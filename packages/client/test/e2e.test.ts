@@ -7,6 +7,7 @@ import { createAuth } from "@rusauth/core";
 import { memoryAdapter } from "@rusauth/core/memory";
 import { memoryEmail } from "@rusauth/core/email";
 import { createHandler } from "@rusauth/core/http";
+import { memoryStorage } from "@rusauth/core/storage";
 import { scryptHasher } from "@rusauth/core";
 import { permissionsAllow } from "@rusauth/core";
 import { requirePermission, requireSession, toNodeHandler } from "@rusauth/express";
@@ -42,6 +43,7 @@ let server: Server;
 let baseURL: string;
 let email: ReturnType<typeof memoryEmail>;
 let auth: ReturnType<typeof createAuth>;
+const storage = memoryStorage();
 
 function lastCode(): string {
   return /\b(\d{6})\b/.exec(email.sent.at(-1)!.text)![1]!;
@@ -56,6 +58,7 @@ before(async () => {
     password: { hasher: scryptHasher({ logN: 10 }) },
     rateLimit: false,
     logger: { error: () => {} },
+    image: { storage, maxBytes: 64 * 1024 },
   });
 
   const handler = createHandler(auth, { bearer: true });
@@ -321,6 +324,46 @@ describe("account end to end", () => {
     const client = createAuthClient({ baseURL: "https://api.example.com/api/auth/" });
     assert.equal(client.oauthUrl("google"), "https://api.example.com/api/auth/oauth/google");
     assert.equal(client.oauthUrl("google", { redirectTo: "/a?b=1" }), "https://api.example.com/api/auth/oauth/google?redirectTo=%2Fa%3Fb%3D1");
+    client.close();
+  });
+});
+
+describe("profile image end to end", () => {
+  test("uploadImage: ticket, direct upload without cookies, confirm", async () => {
+    const browser = browserFetch();
+    const sentToStorage: { credentials?: RequestCredentials; hadCookie: boolean }[] = [];
+
+    // The storage service: records the file the browser sends.
+    const fetcher = (async (input: string | URL | Request, init: RequestInit = {}) => {
+      if (String(input) === "https://files.example.com/upload") {
+        const form = init.body as FormData;
+        const file = form.get("file") as Blob;
+        sentToStorage.push({ ...(init.credentials ? { credentials: init.credentials } : {}), hadCookie: new Headers(init.headers).has("cookie") });
+        storage.put(String(form.get("key")), { format: file.type === "image/png" ? "png" : "other", bytes: file.size });
+        return new Response("{}", { status: 200 });
+      }
+      return browser(input, init);
+    }) as typeof fetch;
+
+    const client = createAuthClient({ baseURL: `${baseURL}/api/auth`, fetch: fetcher });
+    const signUp = await client.signUp({ email: "photo@example.com", password: PASSWORD });
+    assert.ok(signUp.ok);
+    assert.ok((await client.verifyEmail({ verificationId: signUp.data.verification.verificationId, code: lastCode() })).ok);
+
+    const wrongType = await client.uploadImage(new Blob(["x"], { type: "image/webp" }));
+    assert.ok(!wrongType.ok && wrongType.error.code === "INVALID_IMAGE" && wrongType.error.details?.reason === "format");
+
+    const tooBig = await client.uploadImage(new Blob([new Uint8Array(65 * 1024)], { type: "image/png" }));
+    assert.ok(!tooBig.ok && tooBig.error.details?.reason === "size");
+    assert.equal(sentToStorage.length, 0, "refused files are never uploaded");
+
+    const done = await client.uploadImage(new Blob([new Uint8Array(2048)], { type: "image/png" }));
+    assert.ok(done.ok, JSON.stringify(done));
+    assert.match(done.data.user.image!, /^https:\/\/files\.example\.com\//);
+    assert.deepEqual(sentToStorage, [{ credentials: "omit", hadCookie: false }]);
+
+    const removed = await client.removeImage();
+    assert.ok(removed.ok && removed.data.user.image === null);
     client.close();
   });
 });

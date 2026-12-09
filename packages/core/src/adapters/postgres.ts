@@ -121,6 +121,13 @@ CREATE TABLE rusauth_accounts (
 CREATE INDEX rusauth_accounts_user_id_idx ON rusauth_accounts (user_id);
 `,
   },
+  {
+    version: 4,
+    name: "image_key",
+    sql: `
+ALTER TABLE rusauth_users ADD COLUMN image_key text;
+`,
+  },
 ];
 
 const MIGRATION_TABLE = `
@@ -224,6 +231,7 @@ function userFrom(row: Row): UserRecord {
     emailVerified: toBool(row.email_verified),
     name: toStr(row.name),
     image: toStr(row.image),
+    imageKey: toStr(row.image_key),
     passwordHash: toStr(row.password_hash),
     roles: toRoles(row.roles),
     createdAt: toDate(row.created_at),
@@ -276,6 +284,7 @@ const USER_COLUMNS: Record<keyof UserPatch, string> = {
   emailVerified: "email_verified",
   name: "name",
   image: "image",
+  imageKey: "image_key",
   passwordHash: "password_hash",
 };
 

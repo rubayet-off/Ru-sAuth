@@ -16,6 +16,8 @@ You bring the database, the email provider and the UI. RusAuth does the security
 - Sign in with Google (OAuth 2.0 + OpenID Connect, with PKCE)
 - Account settings: change name, change email, delete account; your app chooses how the
   user confirms (password, emailed code, or nothing)
+- Profile photo: direct, signed upload to Cloudinary (or your own storage), checked with the
+  storage service before it is used
 - Works anywhere JavaScript runs on a server: Next.js, Express, Hono, Fastify, plain Node
 
 Every function takes plain input and returns a result. It never touches requests,
@@ -276,6 +278,47 @@ Some things are not flow choices, so they always happen:
 - **The last admin cannot delete their account** (`LAST_ADMIN`); give the role to someone
   else first. Deleting removes sessions, codes, roles and linked Google accounts.
 
+## Profile photo
+
+The browser uploads straight to your storage with a short-lived signed ticket, so files never
+pass through your server. Then RusAuth asks the storage service for the file's real format
+and size before using it.
+
+```ts
+import { cloudinaryStorage } from "@rusauth/core/storage";
+
+const auth = createAuth({
+  // ...
+  image: {
+    storage: cloudinaryStorage({
+      cloudName: process.env.CLOUDINARY_CLOUD_NAME!,
+      apiKey: process.env.CLOUDINARY_API_KEY!,
+      apiSecret: process.env.CLOUDINARY_API_SECRET!,
+      transformation: "c_limit,w_1024,h_1024", // optional: scale big photos down
+    }),
+    formats: ["png", "jpg"],      // default; "jpg" covers .jpg and .jpeg
+    maxBytes: 5 * 1024 * 1024,    // default 5 MiB
+  },
+});
+```
+
+In the browser it is one call: `await client.uploadImage(fileInput.files[0])`.
+
+What happens:
+
+1. `createImageUpload(token)` returns a ticket signed for one random key in this user's
+   folder. Cloudinary itself refuses any format not on the list.
+2. The browser posts the file to Cloudinary (without your site's cookies).
+3. `setImage(token, { uploadId })` checks the upload belongs to this user and is under 15
+   minutes old, asks Cloudinary for the real format and size, and refuses (and deletes)
+   anything else. The previous photo is deleted.
+
+- `removeImage(token)` removes the photo and deletes the file.
+- **Deleting an account deletes the photo first.** If that fails, the account is kept
+  (`STORAGE_ERROR`) so no file is left without an owner.
+- A Google profile photo is only a link; nothing is uploaded or deleted for it.
+- Other storage (S3, R2...): implement `StorageAdapter` (`createUpload`, `inspect`, `delete`).
+
 ## Sign in with Google
 
 ```ts
@@ -341,6 +384,8 @@ What happens:
 | `confirmEmailChange(token, { verificationId, code })` | Step 2: changes the email |
 | `deleteAccount(token, { confirm? })` | Deletes the account permanently |
 | `startOAuth({ provider, redirectTo? })` / `finishOAuth(...)` | Google sign-in, if you build the routes yourself |
+| `createImageUpload(token)` / `setImage(token, { uploadId })` | Profile photo upload, checked with storage |
+| `removeImage(token)` | Removes the photo and deletes the file |
 | `auth.admin.*` | Trusted scripts, no session: roles, users, `deleteUser`, `updateUser` |
 | `cleanup()` | Deletes expired data and stale sign-ups; run on a schedule |
 
@@ -350,7 +395,9 @@ What happens:
 `INVALID_CODE`, `TOO_MANY_ATTEMPTS`, `RATE_LIMITED` (with `retryAfter` seconds),
 `EMAIL_IN_USE`, `EMAIL_NOT_VERIFIED`, `PASSWORD_NOT_SET`, `PASSWORD_ALREADY_SET`,
 `SESSION_NOT_FOUND`, `PERMISSION_DENIED`, `USER_NOT_FOUND`, `INVALID_ROLE`, `LAST_ADMIN`,
-`CONFIRMATION_REQUIRED`, `OAUTH_FAILED`, `OAUTH_CANCELLED`, `OAUTH_EMAIL_NOT_VERIFIED`.
+`CONFIRMATION_REQUIRED`, `OAUTH_FAILED`, `OAUTH_CANCELLED`, `OAUTH_EMAIL_NOT_VERIFIED`,
+`INVALID_IMAGE` (`details.reason`: `format`, `size`, `missing`, `expired`, `invalid`),
+`STORAGE_ERROR`.
 
 ## Security design
 
@@ -392,6 +439,7 @@ createAuth({
     beforeDelete: async (user) => {},
   },
   oauth: { google: { clientId, clientSecret, redirectURI, prompt? }, linkByEmail: true },
+  image: { storage, formats: ["png", "jpg"], maxBytes: 5242880, uploadExpiresIn: 900, folder: "rusauth/avatars" },
   backgroundTask: (task) => waitUntil(task),
   logger: { error: (message, error) => {} },
 });

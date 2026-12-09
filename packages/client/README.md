@@ -52,6 +52,8 @@ if (result.ok) {
 | `requestConfirmationCode({ action })` | Code to the current email, for `"change-email"` / `"delete-account"` |
 | `requestEmailChange({ newEmail, confirm? })`, `confirmEmailChange({ verificationId, code })` | `confirm` is `{ password }` or `{ verificationId, code }` |
 | `deleteAccount({ confirm? })` | Signs out afterwards |
+| `uploadImage(file)` | Profile photo in one call; checks type and size first, then the server checks with storage |
+| `createImageUpload()`, `setImage({ uploadId })`, `removeImage()` | The same steps one by one |
 | `oauthUrl("google", { redirectTo? })`, `signInWithOAuth("google", { redirectTo? })` | Google sign-in link / redirect |
 | `subscribe(listener)` | Called when the session changes in this or another tab |
 | `admin.listUsers({ role?, search?, limit?, cursor? })` | Needs `users:read` on the server |

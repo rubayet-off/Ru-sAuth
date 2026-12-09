@@ -29,6 +29,10 @@ export const ERROR_STATUS = {
   OAUTH_CANCELLED: 400,
   /** The provider did not confirm the email, so it cannot be used. */
   OAUTH_EMAIL_NOT_VERIFIED: 403,
+  /** The uploaded image is missing, too large or not an allowed format (details.reason). */
+  INVALID_IMAGE: 400,
+  /** The file storage service failed or could not be reached. */
+  STORAGE_ERROR: 502,
   /** HTTP layer: the request came from an origin that is not allowed. */
   FORBIDDEN: 403,
   /** HTTP layer: no such route. */
@@ -63,6 +67,8 @@ const DEFAULT_MESSAGES: Record<AuthErrorCode, string> = {
   OAUTH_FAILED: "Signing in with the provider failed. Please try again.",
   OAUTH_CANCELLED: "Sign-in was cancelled.",
   OAUTH_EMAIL_NOT_VERIFIED: "The provider has not verified this email address.",
+  INVALID_IMAGE: "The image is missing, too large or not an allowed format.",
+  STORAGE_ERROR: "The image service is not available right now. Please try again.",
   FORBIDDEN: "This request is not allowed from this origin.",
   NOT_FOUND: "Not found.",
   PAYLOAD_TOO_LARGE: "The request body is too large.",

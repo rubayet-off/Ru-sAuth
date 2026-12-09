@@ -2,6 +2,7 @@ export {
   createAuth,
   type AccessRule,
   type AccountConfig,
+  type ImageConfig,
   type ConfirmMethod,
   type Confirmation,
   type SensitiveAction,
@@ -54,6 +55,10 @@ export {
 export {
   UniqueViolationError,
   type OAuthAccountRecord,
+  type ImageFormat,
+  type StorageAdapter,
+  type StoredFile,
+  type UploadTicket,
   type DatabaseAdapter,
   type ListUsersQuery,
   type EmailAdapter,

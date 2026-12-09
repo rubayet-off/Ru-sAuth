@@ -1,4 +1,4 @@
-import { createKeyRing, randomId } from "./crypto.ts";
+import { createKeyRing, randomId, randomToken, seal, unseal } from "./crypto.ts";
 import {
   defaultCodeTemplate,
   defaultNoticeTemplate,
@@ -31,7 +31,10 @@ import {
   UniqueViolationError,
   type DatabaseAdapter,
   type EmailAdapter,
+  type ImageFormat,
   type PasswordHasher,
+  type StorageAdapter,
+  type UploadTicket,
   type RequestContext,
   type Session,
   type User,
@@ -93,6 +96,56 @@ export interface AccountConfig {
   beforeDelete?: (user: User) => Promise<void> | void;
 }
 
+/** Profile images: where they are stored and what is accepted. */
+export interface ImageConfig {
+  /** For example cloudinaryStorage({...}) from "@rusauth/core/storage". */
+  storage: StorageAdapter;
+  /** Default ["png", "jpg"] ("jpg" covers .jpeg). */
+  formats?: ImageFormat[];
+  /** Largest accepted file in bytes. Default 5 MiB. */
+  maxBytes?: number;
+  /** Seconds the browser has to upload and confirm. Default 900. */
+  uploadExpiresIn?: number;
+  /** Folder (key prefix) for images. Default "rusauth/avatars". */
+  folder?: string;
+}
+
+const IMAGE_FORMATS: readonly ImageFormat[] = ["png", "jpg", "webp", "gif", "avif"];
+
+function readImageConfig(config: ImageConfig | undefined) {
+  if (!config) return null;
+  if (!config.storage) throw new RusAuthConfigError("image.storage is required.");
+
+  const formats = config.formats ?? ["png", "jpg"];
+  if (formats.length === 0 || formats.some((f) => !(IMAGE_FORMATS as readonly string[]).includes(f))) {
+    throw new RusAuthConfigError(`image.formats must be a non-empty list of: ${IMAGE_FORMATS.join(", ")}.`);
+  }
+
+  const maxBytes = config.maxBytes ?? 5 * 1024 * 1024;
+  if (!Number.isInteger(maxBytes) || maxBytes < 1024 || maxBytes > 100 * 1024 * 1024) {
+    throw new RusAuthConfigError("image.maxBytes must be a whole number between 1 KiB and 100 MiB.");
+  }
+
+  const folder = config.folder ?? "rusauth/avatars";
+  if (!/^[A-Za-z0-9_-]+(\/[A-Za-z0-9_-]+)*$/.test(folder)) {
+    throw new RusAuthConfigError("image.folder may only use letters, digits, '-', '_' and '/'.");
+  }
+
+  return {
+    storage: config.storage,
+    formats: [...new Set(formats)],
+    maxBytes,
+    expiresIn: config.uploadExpiresIn ?? 900,
+    folder,
+  };
+}
+
+/** Services report "jpeg" or "jpg"; RusAuth uses "jpg" for both. */
+function normalizeFormat(format: string): string {
+  const lower = format.toLowerCase();
+  return lower === "jpeg" ? "jpg" : lower;
+}
+
 const CONFIRM_METHODS: readonly ConfirmMethod[] = ["password", "email-code"];
 const CONFIRM_PURPOSE: Record<SensitiveAction, VerificationPurpose> = {
   "change-email": "confirm-change-email",
@@ -149,6 +202,8 @@ export interface RusAuthConfig {
   oauth?: OAuthConfig;
   /** Email change, account deletion and their confirmation rules. */
   account?: AccountConfig;
+  /** Profile images (upload straight from the browser to your storage). */
+  image?: ImageConfig;
   /**
    * Role name → permissions. Default `{ user: [], admin: ["*"] }`.
    * Give your admin role "*" or the built-in "users:read" and "roles:assign".
@@ -268,7 +323,7 @@ export function createAuth(config: RusAuthConfig) {
 
   /** The application-facing user: no password hash, live roles and permissions. */
   function toUser(record: UserRecord): User {
-    const { passwordHash, roles: stored, ...user } = record;
+    const { passwordHash, imageKey: _imageKey, roles: stored, ...user } = record;
     const roles = roleModel.activeRoles(stored);
     return { ...user, roles, hasPassword: passwordHash !== null, permissions: roleModel.permissionsOf(roles) };
   }
@@ -283,6 +338,7 @@ export function createAuth(config: RusAuthConfig) {
   const notifyOldEmail = config.account?.changeEmail?.notifyOldEmail ?? true;
   const revokeOnEmailChange = config.account?.changeEmail?.revokeOtherSessions ?? true;
   const noticeTemplates = config.email.notices ?? {};
+  const images = readImageConfig(config.image);
 
   const autoSignIn = config.signUp?.autoSignInAfterVerification ?? true;
   const unverifiedTtlMinutes = config.signUp?.unverifiedUserTtlMinutes ?? 60;
@@ -501,6 +557,17 @@ export function createAuth(config: RusAuthConfig) {
       }
     }
 
+    // The photo goes first: if it cannot be deleted, the user stays, so no
+    // file is left behind without an owner.
+    if (images && record.imageKey) {
+      try {
+        await images.storage.delete(record.imageKey);
+      } catch (error) {
+        logError("Deleting the profile image failed; the user was not deleted", error);
+        return fail("STORAGE_ERROR");
+      }
+    }
+
     try {
       await db.transaction(async (tx) => {
         for (const role of guarded) {
@@ -576,6 +643,16 @@ export function createAuth(config: RusAuthConfig) {
     } catch (error) {
       if (!(error instanceof UniqueViolationError)) throw error;
       return attempt();
+    }
+  }
+
+  /** Deletes a stored image without failing the caller (logged instead). */
+  async function deleteImageQuietly(key: string | null) {
+    if (!images || !key) return;
+    try {
+      await images.storage.delete(key);
+    } catch (error) {
+      logError(`Deleting an old profile image failed (${key})`, error);
     }
   }
 
@@ -1230,6 +1307,121 @@ export function createAuth(config: RusAuthConfig) {
       return deleteUserRecord(resolved.user, { keepLastAdmin: true });
     },
 
+    /* ------------------------- Profile image ------------------------- */
+
+    /**
+     * Step 1 of a photo upload: a signed, short-lived ticket for uploading
+     * straight from the browser to your storage. POST `upload.fields` plus
+     * the file (as `upload.fileField`) to `upload.url`, then call setImage
+     * with `uploadId`. The ticket only allows the configured formats.
+     */
+    async createImageUpload(token: unknown): Promise<
+      Result<{ uploadId: string; upload: UploadTicket; formats: ImageFormat[]; maxBytes: number; expiresAt: Date }>
+    > {
+      if (!images) return fail("INVALID_INPUT", { message: "Profile images are not configured." });
+
+      const resolved = await requireSession(token);
+      if (!resolved) return fail("UNAUTHORIZED");
+
+      const blocked = await limited([["imageUploadPerUser", resolved.user.id]]);
+      if (blocked) return blocked;
+
+      const current = now();
+      const expiresAt = new Date(current.getTime() + images.expiresIn * 1000);
+      const key = `${images.folder}/${resolved.user.id}/${randomToken(12)}`;
+
+      let upload: UploadTicket;
+      try {
+        upload = await images.storage.createUpload({ key, formats: images.formats, now: current, expiresAt });
+      } catch (error) {
+        logError("Creating an image upload failed", error);
+        return fail("STORAGE_ERROR");
+      }
+
+      const uploadId = seal(keys.current("upload"), JSON.stringify({ u: resolved.user.id, k: key, e: expiresAt.getTime() }));
+
+      return ok({ uploadId, upload, formats: [...images.formats], maxBytes: images.maxBytes, expiresAt });
+    },
+
+    /**
+     * Step 2: checks the uploaded file with the storage service itself (real
+     * format and size, not what the browser claims) and makes it the
+     * profile image. A rejected file is deleted. The old image is deleted.
+     */
+    async setImage(token: unknown, input: { uploadId: unknown }): Promise<Result<{ user: User }>> {
+      if (!images) return fail("INVALID_INPUT", { message: "Profile images are not configured." });
+
+      const resolved = await requireSession(token);
+      if (!resolved) return fail("UNAUTHORIZED");
+
+      const raw = typeof input.uploadId === "string" ? unseal(keys.all("upload"), input.uploadId) : null;
+      type Sealed = { u?: unknown; k?: unknown; e?: unknown };
+      let ticket: Sealed | null = null;
+      try {
+        ticket = raw ? (JSON.parse(raw) as Sealed) : null;
+      } catch {
+        ticket = null;
+      }
+
+      // Only this user's own, unexpired upload.
+      if (!ticket || ticket.u !== resolved.user.id || typeof ticket.k !== "string" || typeof ticket.e !== "number") {
+        return fail("INVALID_IMAGE", { details: { reason: "invalid" } });
+      }
+      if (ticket.e <= now().getTime()) return fail("INVALID_IMAGE", { details: { reason: "expired" } });
+
+      const key = ticket.k;
+      if (resolved.user.imageKey === key) return ok({ user: toUser(resolved.user) });
+
+      let file: Awaited<ReturnType<StorageAdapter["inspect"]>>;
+      try {
+        file = await images.storage.inspect(key);
+      } catch (error) {
+        logError("Checking an uploaded image failed", error);
+        return fail("STORAGE_ERROR");
+      }
+
+      if (!file) return fail("INVALID_IMAGE", { details: { reason: "missing" } });
+
+      const format = normalizeFormat(file.format);
+      const problem = !(images.formats as string[]).includes(format)
+        ? "format"
+        : file.bytes > images.maxBytes
+          ? "size"
+          : !/^https:\/\//.test(file.url)
+            ? "url"
+            : null;
+
+      if (problem) {
+        await deleteImageQuietly(key);
+        return fail("INVALID_IMAGE", {
+          details: { reason: problem, formats: [...images.formats], maxBytes: images.maxBytes },
+        });
+      }
+
+      const previous = resolved.user.imageKey;
+      const updated = await db.updateUser(resolved.user.id, { image: file.url, imageKey: key });
+      if (!updated) {
+        await deleteImageQuietly(key);
+        return fail("UNAUTHORIZED");
+      }
+
+      if (previous !== key) await deleteImageQuietly(previous);
+
+      return ok({ user: toUser(updated) });
+    },
+
+    /** Removes the profile image (and deletes the file when RusAuth stored it). */
+    async removeImage(token: unknown): Promise<Result<{ user: User }>> {
+      const resolved = await requireSession(token);
+      if (!resolved) return fail("UNAUTHORIZED");
+
+      const updated = await db.updateUser(resolved.user.id, { image: null, imageKey: null });
+      if (!updated) return fail("UNAUTHORIZED");
+
+      await deleteImageQuietly(resolved.user.imageKey);
+      return ok({ user: toUser(updated) });
+    },
+
     /* ----------------------------- OAuth ----------------------------- */
 
     /**
@@ -1393,10 +1585,13 @@ export function createAuth(config: RusAuthConfig) {
       const name = "name" in input ? normalizeName(input.name) : null;
       if (name === undefined) return fail("INVALID_INPUT", { details: { field: "name" } });
 
+      const before = "image" in input ? await db.findUserById(userId) : null;
       const updated = await db.updateUser(userId, {
         ...("name" in input ? { name } : {}),
-        ...("image" in input ? { image: input.image ?? null } : {}),
+        // An outside URL replaces any image RusAuth stored.
+        ...("image" in input ? { image: input.image ?? null, imageKey: null } : {}),
       });
+      if (updated && before?.imageKey) await deleteImageQuietly(before.imageKey);
       return updated ? ok({ user: toUser(updated) }) : fail("USER_NOT_FOUND");
     },
   };
@@ -1411,6 +1606,7 @@ export function createAuth(config: RusAuthConfig) {
     options: {
       oauthProviders: [...oauth.providers],
       oauthStateMaxAge: oauth.maxAge,
+      images: images ? { formats: [...images.formats], maxBytes: images.maxBytes } : null,
       session: sessionOptions,
       verification: verificationOptions,
       passwordPolicy: { minLength: policy.minLength, maxLength: policy.maxLength },

@@ -66,7 +66,7 @@ export function memoryAdapter(options: { now?: () => Date } = {}): DatabaseAdapt
       }
 
       const time = now();
-      const record: UserRecord = { ...input, image: null, roles: [], createdAt: time, updatedAt: time };
+      const record: UserRecord = { ...input, image: null, imageKey: null, roles: [], createdAt: time, updatedAt: time };
       users.set(record.id, record);
 
       return withRoles(record)!;

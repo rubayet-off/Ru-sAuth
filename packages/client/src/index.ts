@@ -53,6 +53,25 @@ export type Confirmation = { password: string } | { verificationId: string; code
 
 export type SensitiveAction = "change-email" | "delete-account";
 
+export type ImageFormat = "png" | "jpg" | "webp" | "gif" | "avif";
+
+/** A signed upload straight to the storage service (from createImageUpload). */
+export interface ImageUploadTicket {
+  uploadId: string;
+  upload: { url: string; method: "POST"; fields: Record<string, string>; fileField: string };
+  formats: ImageFormat[];
+  maxBytes: number;
+  expiresAt: string;
+}
+
+const MIME: Record<ImageFormat, string[]> = {
+  png: ["image/png"],
+  jpg: ["image/jpeg", "image/jpg", "image/pjpeg"],
+  webp: ["image/webp"],
+  gif: ["image/gif"],
+  avif: ["image/avif"],
+};
+
 export type ClientResult<T> = { ok: true; data: T } | { ok: false; error: ClientError };
 
 /** Where a bearer-mode client keeps its token (e.g. SecureStore on mobile). */
@@ -296,6 +315,64 @@ export function createAuthClient(options: ClientOptions = {}) {
     /** Permanently deletes the signed-in account and signs out. */
     deleteAccount: async (input: { confirm?: Confirmation } = {}) =>
       afterSignOut(await request<{ deleted: true }>("POST", "/account/delete", input)),
+
+    /* ------------------------ profile image ------------------------- */
+
+    /** Step 1: a signed ticket for uploading straight to storage. */
+    createImageUpload: () => request<ImageUploadTicket>("POST", "/account/image/upload"),
+
+    /** Step 3: the server checks the stored file and makes it the profile image. */
+    setImage: (input: { uploadId: string }) => request<{ user: ClientUser }>("POST", "/account/image", input),
+
+    removeImage: () => request<{ user: ClientUser }>("POST", "/account/image/remove"),
+
+    /**
+     * All three steps for a file from an <input type="file">: ticket, direct
+     * upload, confirm. Checks type and size first for a quick message; the
+     * server checks again with the storage service, which is what counts.
+     * Errors: INVALID_IMAGE (details.reason "format" | "size" | ...),
+     * UPLOAD_FAILED, NETWORK_ERROR, or any server code.
+     */
+    async uploadImage(file: Blob): Promise<ClientResult<{ user: ClientUser }>> {
+      const ticket = await request<ImageUploadTicket>("POST", "/account/image/upload");
+      if (!ticket.ok) return ticket;
+
+      const { formats, maxBytes, upload, uploadId } = ticket.data;
+      const invalid = (reason: string, message: string): ClientResult<never> => ({
+        ok: false,
+        error: { code: "INVALID_IMAGE", message, status: 400, details: { reason, formats, maxBytes } },
+      });
+
+      if (file.type && !formats.some((f) => MIME[f]?.includes(file.type))) {
+        return invalid("format", `Please choose a ${formats.map((f) => f.toUpperCase()).join(", ")} image.`);
+      }
+      if (file.size > maxBytes) {
+        return invalid("size", `The image must be ${Math.floor(maxBytes / 1024 / 1024) || 1} MB or smaller.`);
+      }
+
+      const form = new FormData();
+      for (const [name, value] of Object.entries(upload.fields)) form.append(name, value);
+      form.append(upload.fileField, file);
+
+      let response: Response;
+      try {
+        // Never send this site's cookies to the storage service.
+        response = await doFetch(upload.url, { method: "POST", body: form, credentials: "omit" });
+      } catch {
+        return {
+          ok: false,
+          error: { code: "NETWORK_ERROR", message: "Could not reach the image service. Check your connection.", status: 0 },
+        };
+      }
+
+      if (!response.ok) {
+        return response.status >= 400 && response.status < 500
+          ? invalid("rejected", "The image service refused this file.")
+          : { ok: false, error: { code: "UPLOAD_FAILED", message: "The upload failed. Please try again.", status: response.status } };
+      }
+
+      return request<{ user: ClientUser }>("POST", "/account/image", { uploadId });
+    },
 
     /* ---------------------------- OAuth ----------------------------- */
 

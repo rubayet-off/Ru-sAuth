@@ -15,6 +15,7 @@ export interface RateLimitRules {
   sendCodePerIp: RateLimitRule;
   verifyCodePerIp: RateLimitRule;
   passwordCheckPerUser: RateLimitRule;
+  imageUploadPerUser: RateLimitRule;
 }
 
 export const DEFAULT_RATE_LIMITS: RateLimitRules = {
@@ -25,6 +26,7 @@ export const DEFAULT_RATE_LIMITS: RateLimitRules = {
   sendCodePerIp: { max: 20, windowSeconds: 60 * 60 },
   verifyCodePerIp: { max: 30, windowSeconds: 15 * 60 },
   passwordCheckPerUser: { max: 10, windowSeconds: 15 * 60 },
+  imageUploadPerUser: { max: 20, windowSeconds: 60 * 60 },
 };
 
 export interface RateLimiter {

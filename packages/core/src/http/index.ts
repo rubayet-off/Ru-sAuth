@@ -469,6 +469,18 @@ export function createHandler(auth: RusAuth, options: HandlerOptions = {}) {
         return { result, clear: result.ok };
       },
     },
+    "/account/image/upload": {
+      method: "POST",
+      run: async ({ token }) => ({ result: await api.createImageUpload(token) }),
+    },
+    "/account/image": {
+      method: "POST",
+      run: async ({ token, body }) => ({ result: await api.setImage(token, { uploadId: body.uploadId }) }),
+    },
+    "/account/image/remove": {
+      method: "POST",
+      run: async ({ token }) => ({ result: await api.removeImage(token) }),
+    },
     "/admin/users/delete": {
       method: "POST",
       run: async ({ token, body }) => ({

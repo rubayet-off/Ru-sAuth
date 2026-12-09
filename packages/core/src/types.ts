@@ -9,6 +9,11 @@ export interface UserRecord {
   emailVerified: boolean;
   name: string | null;
   image: string | null;
+  /**
+   * Storage key of an image RusAuth uploaded (so it can delete it later).
+   * Null for no image or an outside URL such as a Google photo.
+   */
+  imageKey: string | null;
   /** Null for accounts that have no password yet (for example OAuth-only). */
   passwordHash: string | null;
   /** Role names stored for this user (unsorted). */
@@ -22,7 +27,7 @@ export interface UserRecord {
  * `roles` holds only roles that exist in the current config, and
  * `permissions` is everything those roles grant.
  */
-export type User = Omit<UserRecord, "passwordHash"> & {
+export type User = Omit<UserRecord, "passwordHash" | "imageKey"> & {
   hasPassword: boolean;
   permissions: string[];
 };
@@ -99,7 +104,7 @@ export interface ListUsersQuery {
 }
 
 export type UserPatch = Partial<
-  Pick<UserRecord, "email" | "emailVerified" | "name" | "image" | "passwordHash">
+  Pick<UserRecord, "email" | "emailVerified" | "name" | "image" | "imageKey" | "passwordHash">
 >;
 
 export interface RateLimitHit {
@@ -200,6 +205,52 @@ export class UniqueViolationError extends Error {
     super(message);
     this.name = "UniqueViolationError";
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* File storage (profile images)                                       */
+/* ------------------------------------------------------------------ */
+
+/** Image formats RusAuth can accept. "jpg" covers .jpg and .jpeg. */
+export type ImageFormat = "png" | "jpg" | "webp" | "gif" | "avif";
+
+/** What the browser needs to upload a file straight to the storage service. */
+export interface UploadTicket {
+  /** POST a multipart form here. */
+  url: string;
+  method: "POST";
+  /** Put these in the form first, exactly as given. */
+  fields: Record<string, string>;
+  /** Then the file, under this field name. */
+  fileField: string;
+}
+
+/** What the storage service itself says about a stored file. */
+export interface StoredFile {
+  /** Public https URL to show. */
+  url: string;
+  /** Real format, detected by the service from the file contents. */
+  format: string;
+  bytes: number;
+  width?: number;
+  height?: number;
+}
+
+/**
+ * Where profile images live. @rusauth/core ships cloudinaryStorage() and
+ * memoryStorage(); implement this for S3, R2 or anything else.
+ */
+export interface StorageAdapter {
+  /**
+   * Signs a direct upload of one file to `key`. The service must refuse
+   * formats outside `formats` and the signature must stop working by
+   * `expiresAt` (or sooner).
+   */
+  createUpload(input: { key: string; formats: ImageFormat[]; now: Date; expiresAt: Date }): Promise<UploadTicket>;
+  /** Looks the file up at the service. Null when it does not exist. */
+  inspect(key: string): Promise<StoredFile | null>;
+  /** Deletes the file. Succeeds when it is already gone. */
+  delete(key: string): Promise<void>;
 }
 
 /* ------------------------------------------------------------------ */
