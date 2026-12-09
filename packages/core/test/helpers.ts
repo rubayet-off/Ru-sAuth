@@ -24,7 +24,7 @@ export async function pgPool() {
       (process.env.RUSAUTH_TEST_PG ?? "").split(":");
     pool = wirePool({ host, port: Number(port), user, database });
     await pool.query(
-      "DROP TABLE IF EXISTS rusauth_rate_limits, rusauth_verifications, rusauth_sessions, rusauth_users, rusauth_schema_migrations CASCADE",
+      "DROP TABLE IF EXISTS rusauth_user_roles, rusauth_rate_limits, rusauth_verifications, rusauth_sessions, rusauth_users, rusauth_schema_migrations CASCADE",
     );
     await migrate(pool);
   }
@@ -55,7 +55,7 @@ export async function setup(kind: Kind, overrides: Partial<RusAuthConfig> = {}) 
   if (kind === "postgres") {
     const p = await pgPool();
     await p.query(
-      "TRUNCATE rusauth_rate_limits, rusauth_verifications, rusauth_sessions, rusauth_users CASCADE",
+      "TRUNCATE rusauth_user_roles, rusauth_rate_limits, rusauth_verifications, rusauth_sessions, rusauth_users CASCADE",
     );
     db = postgresAdapter(p, { now: clock.now });
   } else {

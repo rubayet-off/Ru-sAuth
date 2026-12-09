@@ -48,6 +48,20 @@ if (result.ok) {
 | `changePassword({ currentPassword, newPassword })` | Signs out other devices |
 | `requestAddPassword()`, `addPassword({ verificationId, code, newPassword })` | Accounts without a password |
 | `subscribe(listener)` | Called when the session changes in this or another tab |
+| `admin.listUsers({ role?, search?, limit?, cursor? })` | Needs `users:read` on the server |
+| `admin.getUser({ userId })`, `admin.assignRole({ userId, role })`, `admin.removeRole(...)` | Needs `users:read` / `roles:assign` |
+
+## Roles in the UI
+
+```tsx
+import { hasPermission, hasRole } from "@rusauth/client";
+
+{hasRole(user, "seller") && <a href="/seller">My shop</a>}
+{hasPermission(user, "product:create") && <button>Add product</button>}
+```
+
+These only decide what to *show*. The server checks every request itself, so hiding a
+button is never the protection.
 
 ## Keep the UI in sync across tabs
 

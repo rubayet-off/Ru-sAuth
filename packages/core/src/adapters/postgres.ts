@@ -86,6 +86,21 @@ CREATE TABLE rusauth_rate_limits (
 CREATE INDEX rusauth_rate_limits_reset_at_idx ON rusauth_rate_limits (reset_at);
 `,
   },
+  {
+    version: 2,
+    name: "roles",
+    sql: `
+CREATE TABLE rusauth_user_roles (
+  user_id    text NOT NULL REFERENCES rusauth_users (id) ON DELETE CASCADE,
+  role       text NOT NULL CHECK (role ~ '^[a-z][a-z0-9_-]{0,31}$'),
+  granted_by text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_id, role)
+);
+CREATE INDEX rusauth_user_roles_role_idx ON rusauth_user_roles (role);
+CREATE INDEX rusauth_users_created_at_idx ON rusauth_users (created_at DESC, id DESC);
+`,
+  },
 ];
 
 const MIGRATION_TABLE = `
@@ -163,6 +178,25 @@ const toDate = (value: unknown): Date => (value instanceof Date ? value : new Da
 const toBool = (value: unknown): boolean => value === true || value === "t" || value === "true";
 const toStr = (value: unknown): string | null => (value === null || value === undefined ? null : String(value));
 
+/** Postgres text[] arrives as a JS array (pg) or as "{a,b}" text (other drivers). */
+function toRoles(value: unknown): string[] {
+  if (Array.isArray(value)) return value.map(String);
+  if (typeof value !== "string") return [];
+
+  const inner = value.replace(/^\{|\}$/g, "");
+  return inner ? inner.split(",") : [];
+}
+
+/** Every user query returns the row plus its roles. */
+const USER_COLUMNS_SQL = `u.*, COALESCE(
+  (SELECT array_agg(r.role ORDER BY r.role) FROM rusauth_user_roles r WHERE r.user_id = u.id),
+  '{}'::text[]) AS roles`;
+
+/** Escapes LIKE wildcards so a search for "50%" means the literal text. */
+function likePattern(search: string): string {
+  return `%${search.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+}
+
 function userFrom(row: Row): UserRecord {
   return {
     id: String(row.id),
@@ -171,6 +205,7 @@ function userFrom(row: Row): UserRecord {
     name: toStr(row.name),
     image: toStr(row.image),
     passwordHash: toStr(row.password_hash),
+    roles: toRoles(row.roles),
     createdAt: toDate(row.created_at),
     updatedAt: toDate(row.updated_at),
   };
@@ -236,12 +271,12 @@ export function postgresAdapter(pool: PoolLike, options: PostgresAdapterOptions 
       },
 
       async findUserById(id) {
-        const { rows } = await q("SELECT * FROM rusauth_users WHERE id = $1", [id]);
+        const { rows } = await q(`SELECT ${USER_COLUMNS_SQL} FROM rusauth_users u WHERE u.id = $1`, [id]);
         return rows[0] ? userFrom(rows[0]) : null;
       },
 
       async findUserByEmail(email) {
-        const { rows } = await q("SELECT * FROM rusauth_users WHERE email = $1", [email]);
+        const { rows } = await q(`SELECT ${USER_COLUMNS_SQL} FROM rusauth_users u WHERE u.email = $1`, [email]);
         return rows[0] ? userFrom(rows[0]) : null;
       },
 
@@ -251,7 +286,7 @@ export function postgresAdapter(pool: PoolLike, options: PostgresAdapterOptions 
         try {
           const { rows } = await q(
             `INSERT INTO rusauth_users (id, email, email_verified, name, password_hash, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $6) RETURNING *`,
+             VALUES ($1, $2, $3, $4, $5, $6, $6) RETURNING *, '{}'::text[] AS roles`,
             [user.id, user.email, user.emailVerified, user.name, user.passwordHash, time],
           );
           return userFrom(rows[0]!);
@@ -277,7 +312,8 @@ export function postgresAdapter(pool: PoolLike, options: PostgresAdapterOptions 
 
         try {
           const { rows } = await q(
-            `UPDATE rusauth_users SET ${sets.join(", ")} WHERE id = $1 RETURNING *`,
+            `WITH u AS (UPDATE rusauth_users SET ${sets.join(", ")} WHERE id = $1 RETURNING *)
+             SELECT ${USER_COLUMNS_SQL} FROM u`,
             params,
           );
           return rows[0] ? userFrom(rows[0]) : null;
@@ -380,6 +416,67 @@ export function postgresAdapter(pool: PoolLike, options: PostgresAdapterOptions 
           "DELETE FROM rusauth_verifications WHERE user_id = $1 AND ($2::text IS NULL OR purpose = $2)",
           [userId, purpose ?? null],
         );
+      },
+
+      async addUserRole(userId, role, grantedBy) {
+        try {
+          const result = await q(
+            `INSERT INTO rusauth_user_roles (user_id, role, granted_by, created_at)
+             VALUES ($1, $2, $3, $4) ON CONFLICT (user_id, role) DO NOTHING`,
+            [userId, role, grantedBy, now()],
+          );
+          return (result.rowCount ?? 0) > 0;
+        } catch (error) {
+          // 23503: the user does not exist (foreign key).
+          if ((error as { code?: unknown }).code === "23503") return false;
+          throw error;
+        }
+      },
+
+      async removeUserRole(userId, role, { keepAtLeastOne }) {
+        // One statement: lock every holder of the role first (FOR UPDATE), so
+        // two concurrent removals are serialised and the second one sees the
+        // first one's result. The last holder is never removed.
+        const { rows } = await q(
+          `WITH holders AS (
+             SELECT user_id FROM rusauth_user_roles WHERE role = $2 FOR UPDATE
+           ),
+           removed AS (
+             DELETE FROM rusauth_user_roles
+             WHERE user_id = $1 AND role = $2
+               AND (NOT $3::boolean OR (SELECT count(*) FROM holders) > 1)
+             RETURNING 1
+           )
+           SELECT (SELECT count(*) FROM removed) AS removed,
+                  EXISTS (SELECT 1 FROM holders WHERE user_id = $1) AS had`,
+          [userId, role, keepAtLeastOne],
+        );
+
+        const row = rows[0]!;
+        if (Number(row.removed) > 0) return "removed";
+        return toBool(row.had) ? "last-holder" : "not-found";
+      },
+
+      async listUsers(query) {
+        const { rows } = await q(
+          `SELECT ${USER_COLUMNS_SQL} FROM rusauth_users u
+           WHERE ($1::boolean OR u.email_verified)
+             AND ($2::text IS NULL OR EXISTS (
+                   SELECT 1 FROM rusauth_user_roles r WHERE r.user_id = u.id AND r.role = $2))
+             AND ($3::text IS NULL OR u.email ILIKE $3 OR u.name ILIKE $3)
+             AND ($4::timestamptz IS NULL OR (u.created_at, u.id) < ($4::timestamptz, $5::text))
+           ORDER BY u.created_at DESC, u.id DESC
+           LIMIT $6`,
+          [
+            query.includeUnverified,
+            query.role ?? null,
+            query.search ? likePattern(query.search) : null,
+            query.cursor?.createdAt ?? null,
+            query.cursor?.id ?? null,
+            query.limit,
+          ],
+        );
+        return rows.map(userFrom);
       },
 
       async hitRateLimit(key, windowMs) {

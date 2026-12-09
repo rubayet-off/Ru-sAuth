@@ -34,6 +34,21 @@ Routes available under `/api/auth`: `POST /sign-up`, `/verify-email`, `/resend-c
 `/password/forgot`, `/password/check-code`, `/password/reset`, `/password/change`,
 `/password/add/request`, `/password/add`, and `GET /session`, `/sessions`.
 
+## Roles and permissions
+
+```ts
+import { requireRole, requirePermission } from "@rusauth/express";
+
+app.post("/api/products", requirePermission(authHandler, "product:create"), createProduct);
+app.get("/api/admin/stats", requireRole(authHandler, "admin"), stats);
+app.get("/api/shop", requireSession(authHandler, { role: ["seller", "admin"] }), shop);
+```
+
+Not signed in → 401 `UNAUTHORIZED`; signed in without access → 403 `PERMISSION_DENIED`.
+
+Admin routes are built in: `GET /api/auth/admin/users`, `GET /api/auth/admin/user?userId=`,
+`POST /api/auth/admin/roles/assign` and `/admin/roles/remove` (permission-checked).
+
 ## Behind a proxy
 
 By default the adapter uses the socket address as the client IP and **ignores**
@@ -71,4 +86,5 @@ mode and send `Authorization: Bearer <token>`. `requireSession` accepts both.
 ## Server-side helpers
 
 - `getSession(handler, req)`: the user and session for any Node request.
-- `requireSession(handler)`: middleware, puts `{ user, session }` in `res.locals.auth`.
+- `requireSession(handler, rule?)`: middleware, puts `{ user, session }` in `res.locals.auth`.
+- `requireRole(handler, role)`, `requirePermission(handler, permission)`: shortcuts.

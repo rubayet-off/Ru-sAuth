@@ -1,6 +1,7 @@
 export {
   createAuth,
-  toUser,
+  type AccessRule,
+  type UserPage,
   type PendingVerification,
   type RusAuth,
   type RusAuthConfig,
@@ -31,8 +32,18 @@ export {
 } from "./verification.ts";
 export { maskEmail, normalizeEmail, isValidEmail } from "./validation.ts";
 export {
+  BUILT_IN_PERMISSIONS,
+  DEFAULT_ROLES,
+  canManageRole,
+  hasPermission,
+  hasRole,
+  permissionsAllow,
+  type RolesConfig,
+} from "./rbac.ts";
+export {
   UniqueViolationError,
   type DatabaseAdapter,
+  type ListUsersQuery,
   type EmailAdapter,
   type EmailMessage,
   type NewUser,

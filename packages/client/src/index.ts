@@ -14,6 +14,10 @@ export interface ClientUser {
   name: string | null;
   image: string | null;
   hasPassword: boolean;
+  /** Role names, e.g. ["customer", "seller"]. */
+  roles: string[];
+  /** Everything those roles allow, e.g. ["order:create", "product:*"]. */
+  permissions: string[];
   createdAt: string;
   updatedAt: string;
 }
@@ -65,6 +69,25 @@ export interface ClientOptions {
   fetch?: typeof fetch;
   /** Extra headers on every request. */
   headers?: Record<string, string>;
+}
+
+/* ------------------------------------------------------------------ */
+/* Role helpers (for showing or hiding UI; the server still decides)   */
+/* ------------------------------------------------------------------ */
+
+/** "*" allows everything; "product:*" allows every "product:..." permission. */
+export function hasPermission(user: { permissions: readonly string[] } | null | undefined, permission: string): boolean {
+  if (!user) return false;
+  const granted = user.permissions;
+  if (granted.includes("*") || granted.includes(permission)) return true;
+  return granted.some((p) => p.endsWith(":*") && permission.startsWith(p.slice(0, -1)));
+}
+
+/** True when the user has at least one of the roles. */
+export function hasRole(user: { roles: readonly string[] } | null | undefined, role: string | readonly string[]): boolean {
+  if (!user) return false;
+  const wanted = typeof role === "string" ? [role] : role;
+  return wanted.some((r) => user.roles.includes(r));
 }
 
 /* ------------------------------------------------------------------ */
@@ -232,6 +255,24 @@ export function createAuthClient(options: ClientOptions = {}) {
 
     addPassword: (input: { verificationId: string; code: string; newPassword: string }) =>
       request<{ revokedSessions: number }>("POST", "/password/add", input),
+
+    /** Needs the matching permissions on the server ("users:read", "roles:assign"). */
+    admin: {
+      listUsers: (query: { role?: string; search?: string; includeUnverified?: boolean; limit?: number; cursor?: string } = {}) => {
+        const params = new URLSearchParams();
+        for (const [key, value] of Object.entries(query)) {
+          if (value !== undefined && value !== null && value !== "") params.set(key, String(value));
+        }
+        const search = params.toString();
+        return request<{ users: ClientUser[]; nextCursor: string | null }>("GET", `/admin/users${search ? `?${search}` : ""}`);
+      },
+      getUser: (input: { userId: string }) =>
+        request<{ user: ClientUser }>("GET", `/admin/user?userId=${encodeURIComponent(input.userId)}`),
+      assignRole: (input: { userId: string; role: string }) =>
+        request<{ user: ClientUser }>("POST", "/admin/roles/assign", input),
+      removeRole: (input: { userId: string; role: string }) =>
+        request<{ user: ClientUser }>("POST", "/admin/roles/remove", input),
+    },
 
     /**
      * Runs `listener` whenever the session may have changed: sign in or out

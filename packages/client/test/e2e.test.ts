@@ -8,9 +8,10 @@ import { memoryAdapter } from "@rusauth/core/memory";
 import { memoryEmail } from "@rusauth/core/email";
 import { createHandler } from "@rusauth/core/http";
 import { scryptHasher } from "@rusauth/core";
-import { requireSession, toNodeHandler } from "@rusauth/express";
+import { permissionsAllow } from "@rusauth/core";
+import { requirePermission, requireSession, toNodeHandler } from "@rusauth/express";
 
-import { createAuthClient } from "../src/index.ts";
+import { createAuthClient, hasPermission, hasRole } from "../src/index.ts";
 
 const PASSWORD = "correct horse battery";
 
@@ -69,6 +70,13 @@ before(async () => {
         const locals = (res as unknown as { locals: { auth: { user: { email: string } } } }).locals;
         res.setHeader("content-type", "application/json");
         res.end(JSON.stringify({ email: locals.auth.user.email }));
+      });
+    }
+
+    if (req.url === "/api/admin-only") {
+      return void requirePermission(handler, "users:read")(req, res as never, () => {
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ secret: "admin data" }));
       });
     }
 
@@ -214,5 +222,63 @@ describe("client in bearer mode (mobile apps, scripts)", () => {
 
   test("refuses to start without token storage", () => {
     assert.throws(() => createAuthClient({ mode: "bearer" }));
+  });
+});
+
+describe("roles end to end", () => {
+  test("a customer is refused, an admin gets through, and the client can manage roles", async () => {
+    const fetcher = browserFetch();
+    const client = createAuthClient({ baseURL: `${baseURL}/api/auth`, fetch: fetcher });
+
+    const signUp = await client.signUp({ email: "rbac@example.com", password: PASSWORD });
+    assert.ok(signUp.ok);
+    const verified = await client.verifyEmail({ verificationId: signUp.data.verification.verificationId, code: lastCode() });
+    assert.ok(verified.ok);
+
+    assert.deepEqual(verified.data.user.roles, ["user"]);
+    assert.equal(hasPermission(verified.data.user, "users:read"), false);
+
+    const refused = await fetcher(`${baseURL}/api/admin-only`);
+    assert.equal(refused.status, 403);
+    assert.equal(((await refused.json()) as { error: { code: string } }).error.code, "PERMISSION_DENIED");
+
+    const notAllowed = await client.admin.listUsers();
+    assert.ok(!notAllowed.ok && notAllowed.error.code === "PERMISSION_DENIED");
+
+    await auth.admin.assignRole(signUp.data.user.id, "admin");
+
+    // Same session: the new role is live without signing in again.
+    const me = await client.getSession();
+    assert.ok(me.ok);
+    assert.ok(hasRole(me.data.user, "admin"));
+    assert.ok(hasPermission(me.data.user, "anything:at-all"));
+
+    const allowed = await fetcher(`${baseURL}/api/admin-only`);
+    assert.equal(allowed.status, 200);
+
+    const page = await client.admin.listUsers({ search: "rbac", limit: 10 });
+    assert.ok(page.ok);
+    assert.equal(page.data.users[0]?.email, "rbac@example.com");
+
+    const other = await auth.admin.findUserByEmail("e2e@example.com");
+    assert.ok(other.ok);
+    const promoted = await client.admin.assignRole({ userId: other.data.user.id, role: "admin" });
+    assert.ok(promoted.ok);
+    assert.deepEqual(promoted.data.user.roles, ["admin", "user"]);
+
+    const demoted = await client.admin.removeRole({ userId: other.data.user.id, role: "admin" });
+    assert.ok(demoted.ok);
+    client.close();
+  });
+
+  test("the client's hasPermission matches the server's rules exactly", () => {
+    const cases: [string[], string][] = [
+      [["*"], "x:y"], [["product:*"], "product:create"], [["product:*"], "product:a:b"],
+      [["product:*"], "productx:create"], [["product:*"], "*"], [["product:create"], "product:*"],
+      [["order:create"], "order:create"], [[], "order:create"],
+    ];
+    for (const [permissions, wanted] of cases) {
+      assert.equal(hasPermission({ permissions }, wanted), permissionsAllow(permissions, wanted), `${permissions} → ${wanted}`);
+    }
   });
 });

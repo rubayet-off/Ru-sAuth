@@ -12,6 +12,7 @@ You bring the database, the email provider and the UI. RusAuth does the security
 - Sign in, sign out, "stay signed in" with sliding expiry
 - Forgot password, change password, add a password to an account that has none
 - List devices, sign out one device or all others
+- Roles and permissions (RBAC): customers, sellers, admins, or any roles you define
 - Works anywhere JavaScript runs on a server: Next.js, Express, Hono, Fastify, plain Node
 
 Every function takes plain input and returns a result. It never touches requests,
@@ -164,6 +165,62 @@ const authHandler = createHandler(auth, { baseURL: "https://myapp.com" });
 
 Then call it from the browser with `@rusauth/client`.
 
+## Roles and permissions
+
+Every user has one or more roles; each role grants permissions. You define them:
+
+```ts
+const auth = createAuth({
+  // ...
+  roles: {
+    customer: ["order:create", "review:create"],
+    seller: ["product:*", "order:view-own"], // "product:*" = every product permission
+    moderator: ["users:read", "review:delete"],
+    admin: ["*"], // everything
+  },
+  defaultRole: "customer", // every new account gets this
+});
+```
+
+Without `roles`, the default is `{ user: [], admin: ["*"] }` with `defaultRole: "user"`.
+
+```ts
+// Check access (server side)
+const access = await auth.api.authorize(token, { permission: "product:create" });
+// { role: ["seller", "admin"] } = any of these roles; permission arrays = all of them
+
+// Every user object carries them, also in getSession()
+session.data.user.roles;       // ["customer", "seller"]
+session.data.user.permissions; // ["order:create", "order:view-own", "product:*", "review:create"]
+hasPermission(session.data.user, "product:update"); // true
+
+// Manage roles (needs "roles:assign"; lists need "users:read")
+await auth.api.assignRole(adminToken, { userId, role: "seller" });
+await auth.api.removeRole(adminToken, { userId, role: "seller" });
+await auth.api.listUsers(adminToken, { role: "seller", search: "shop", limit: 20, cursor });
+```
+
+**Create the first admin from a script** (trusted server code, no checks):
+
+```ts
+const user = await auth.admin.findUserByEmail("you@example.com");
+if (user.ok) await auth.admin.assignRole(user.data.user.id, "admin");
+```
+
+Rules RusAuth enforces:
+
+- **Live:** roles are read from the database on every request, so a new or removed role
+  takes effect immediately, on existing sessions too.
+- **No escalation:** you can only give or take roles whose every permission you have.
+- **Role managers are admin-only:** roles that can manage roles (`*` or `roles:assign`) can
+  only be given or taken by a full admin (`*`).
+- **Never zero admins:** the last holder of such a role cannot lose it (`LAST_ADMIN`), even
+  when two admins remove each other at the same moment.
+- **Config is the source of truth:** a role removed from `roles` stops counting at once.
+
+What RusAuth does not know is *your* data: "is this product owned by this seller?" stays a
+one-line check in your app, e.g. `product.sellerId === session.user.id`.
+
 ## All functions
 
 | Function | What it does |
@@ -183,6 +240,11 @@ Then call it from the browser with `@rusauth/client`.
 | `changePassword(token, { currentPassword, newPassword })` | Needs the current password; signs out other devices |
 | `requestAddPassword(token)` / `addPassword(token, {...})` | Adds a password to an account without one, confirmed by code |
 | `createSession(userId)` | Server-side only: starts a session for a user you authenticated yourself |
+| `authorize(token, { role?, permission? })` | Session + access check: `UNAUTHORIZED` or `PERMISSION_DENIED` |
+| `listUsers(token, { role?, search?, limit?, cursor?, includeUnverified? })` | Needs `users:read`; newest first, paged |
+| `getUser(token, { userId })` | Needs `users:read` |
+| `assignRole(token, { userId, role })` / `removeRole(...)` | Needs `roles:assign` (see the rules above) |
+| `auth.admin.*` | Same operations for trusted scripts, without a session |
 | `cleanup()` | Deletes expired data and stale sign-ups; run on a schedule |
 
 ## Error codes
@@ -190,7 +252,7 @@ Then call it from the browser with `@rusauth/client`.
 `INVALID_INPUT`, `INVALID_EMAIL`, `WEAK_PASSWORD`, `INVALID_CREDENTIALS`, `UNAUTHORIZED`,
 `INVALID_CODE`, `TOO_MANY_ATTEMPTS`, `RATE_LIMITED` (with `retryAfter` seconds),
 `EMAIL_IN_USE`, `EMAIL_NOT_VERIFIED`, `PASSWORD_NOT_SET`, `PASSWORD_ALREADY_SET`,
-`SESSION_NOT_FOUND`.
+`SESSION_NOT_FOUND`, `PERMISSION_DENIED`, `USER_NOT_FOUND`, `INVALID_ROLE`, `LAST_ADMIN`.
 
 ## Security design
 

@@ -11,12 +11,21 @@ export interface UserRecord {
   image: string | null;
   /** Null for accounts that have no password yet (for example OAuth-only). */
   passwordHash: string | null;
+  /** Role names stored for this user (unsorted). */
+  roles: string[];
   createdAt: Date;
   updatedAt: Date;
 }
 
-/** The user as returned to applications: never includes the password hash. */
-export type User = Omit<UserRecord, "passwordHash"> & { hasPassword: boolean };
+/**
+ * The user as returned to applications: never includes the password hash.
+ * `roles` holds only roles that exist in the current config, and
+ * `permissions` is everything those roles grant.
+ */
+export type User = Omit<UserRecord, "passwordHash"> & {
+  hasPassword: boolean;
+  permissions: string[];
+};
 
 export interface SessionRecord {
   /** Public id, safe to show and to use for revoking. Not the token. */
@@ -61,6 +70,16 @@ export interface NewUser {
   emailVerified: boolean;
   name: string | null;
   passwordHash: string | null;
+}
+
+export interface ListUsersQuery {
+  role?: string;
+  /** Case-insensitive match on email or name. */
+  search?: string;
+  includeUnverified: boolean;
+  limit: number;
+  /** Return users created before this point (newest first). */
+  cursor?: { createdAt: Date; id: string };
 }
 
 export type UserPatch = Partial<
@@ -124,6 +143,21 @@ export interface DatabaseAdapter {
     userId: string,
     purpose?: VerificationPurpose,
   ): Promise<void>;
+
+  /** Gives a role. Returns false if the user already had it. */
+  addUserRole(userId: string, role: string, grantedBy: string | null): Promise<boolean>;
+  /**
+   * Takes a role away. With `keepAtLeastOne`, refuses (returns "last-holder")
+   * when this user is the only one left with the role. Must be safe when two
+   * removals run at the same time: one of them has to see "last-holder".
+   */
+  removeUserRole(
+    userId: string,
+    role: string,
+    options: { keepAtLeastOne: boolean },
+  ): Promise<"removed" | "not-found" | "last-holder">;
+  /** Newest first, ordered by (createdAt, id) descending. */
+  listUsers(query: ListUsersQuery): Promise<UserRecord[]>;
 
   /** Fixed-window counter: counts this hit and returns the window state. */
   hitRateLimit(key: string, windowMs: number): Promise<RateLimitHit>;

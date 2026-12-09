@@ -33,6 +33,13 @@ import {
 } from "./types.ts";
 import { isValidEmail, normalizeEmail, normalizeName } from "./validation.ts";
 import {
+  BUILT_IN_PERMISSIONS,
+  canManageRole,
+  createRoleModel,
+  permissionsAllow,
+  type RolesConfig,
+} from "./rbac.ts";
+import {
   createVerificationEngine,
   DEFAULT_VERIFICATION_OPTIONS,
   type CodeChallenge,
@@ -64,6 +71,16 @@ export interface RusAuthConfig {
     legacyVerify?: (hash: string, password: string) => Promise<boolean>;
   };
   session?: Partial<SessionOptions>;
+  /**
+   * Role name → permissions. Default `{ user: [], admin: ["*"] }`.
+   * Give your admin role "*" or the built-in "users:read" and "roles:assign".
+   */
+  roles?: RolesConfig;
+  /**
+   * Role(s) every new account gets. Default "user" with the default roles,
+   * none with custom roles unless set. `null` for none.
+   */
+  defaultRole?: string | string[] | null;
   verification?: Partial<VerificationOptions>;
   /** Override limits, or `false` to disable (tests only). */
   rateLimit?: Partial<RateLimitRules> | false;
@@ -103,9 +120,30 @@ export interface PendingVerification {
 
 export type SessionWithFlag = Session & { current: boolean };
 
-export function toUser(record: UserRecord): User {
-  const { passwordHash, ...user } = record;
-  return { ...user, hasPassword: passwordHash !== null };
+/** Who may do something: any of `role`, and all of `permission`. */
+export interface AccessRule {
+  role?: string | string[];
+  permission?: string | string[];
+}
+
+export interface UserPage {
+  users: User[];
+  /** Pass to the next call to get the following page; null at the end. */
+  nextCursor: string | null;
+}
+
+function encodeCursor(user: UserRecord): string {
+  return Buffer.from(`${user.createdAt.toISOString()}|${user.id}`).toString("base64url");
+}
+
+function decodeCursor(value: unknown): { createdAt: Date; id: string } | null | "invalid" {
+  if (value === undefined || value === null || value === "") return null;
+  if (typeof value !== "string" || value.length > 200) return "invalid";
+
+  const [iso = "", id = ""] = Buffer.from(value, "base64url").toString("utf8").split("|");
+  const createdAt = new Date(iso);
+
+  return Number.isNaN(createdAt.getTime()) || !/^[A-Za-z0-9_-]{1,64}$/.test(id) ? "invalid" : { createdAt, id };
 }
 
 /* ------------------------------------------------------------------ */
@@ -148,6 +186,15 @@ export function createAuth(config: RusAuthConfig) {
     config.rateLimit === false ? false : { ...DEFAULT_RATE_LIMITS, ...config.rateLimit },
   );
 
+  const roleModel = createRoleModel(config.roles, config.defaultRole);
+
+  /** The application-facing user: no password hash, live roles and permissions. */
+  function toUser(record: UserRecord): User {
+    const { passwordHash, roles: stored, ...user } = record;
+    const roles = roleModel.activeRoles(stored);
+    return { ...user, roles, hasPassword: passwordHash !== null, permissions: roleModel.permissionsOf(roles) };
+  }
+
   const autoSignIn = config.signUp?.autoSignInAfterVerification ?? true;
   const unverifiedTtlMinutes = config.signUp?.unverifiedUserTtlMinutes ?? 60;
 
@@ -166,6 +213,106 @@ export function createAuth(config: RusAuthConfig) {
   async function requireSession(token: unknown) {
     const resolved = await sessions.validate(db, token);
     return resolved ?? null;
+  }
+
+  /** Session + access rule check shared by authorize() and the admin API. */
+  async function authorizeToken(token: unknown, rule: AccessRule) {
+    const resolved = await requireSession(token);
+    if (!resolved) return fail<never>("UNAUTHORIZED");
+
+    const user = toUser(resolved.user);
+    const roles = rule.role === undefined ? [] : typeof rule.role === "string" ? [rule.role] : rule.role;
+    const permissions =
+      rule.permission === undefined ? [] : typeof rule.permission === "string" ? [rule.permission] : rule.permission;
+
+    const roleOk = roles.length === 0 || roles.some((role) => user.roles.includes(role));
+    const permissionOk = permissions.every((permission) => permissionsAllow(user.permissions, permission));
+
+    if (!roleOk || !permissionOk) return fail<never>("PERMISSION_DENIED");
+
+    return ok({ user, session: toSession(resolved.record) });
+  }
+
+  async function listUsersInternal(input: {
+    role?: unknown;
+    search?: unknown;
+    includeUnverified?: unknown;
+    limit?: unknown;
+    cursor?: unknown;
+  }): Promise<Result<UserPage>> {
+    if (input.role !== undefined && input.role !== null && input.role !== "" && !roleModel.isRole(input.role)) {
+      return fail("INVALID_ROLE");
+    }
+
+    const cursor = decodeCursor(input.cursor);
+    if (cursor === "invalid") return fail("INVALID_INPUT", { details: { field: "cursor" } });
+
+    const requested = Number(input.limit ?? 20);
+    const limit = Number.isInteger(requested) ? Math.min(Math.max(requested, 1), 100) : 20;
+    const search = typeof input.search === "string" ? input.search.trim().slice(0, 100) : "";
+
+    const rows = await db.listUsers({
+      ...(roleModel.isRole(input.role) ? { role: input.role } : {}),
+      ...(search ? { search } : {}),
+      includeUnverified: input.includeUnverified === true || input.includeUnverified === "true",
+      limit: limit + 1,
+      ...(cursor ? { cursor } : {}),
+    });
+
+    const page = rows.slice(0, limit);
+
+    return ok({
+      users: page.map(toUser),
+      nextCursor: rows.length > limit ? encodeCursor(page[page.length - 1]!) : null,
+    });
+  }
+
+  /**
+   * Gives or takes a role. `actor` is null for trusted server code
+   * (auth.admin), which skips the permission checks.
+   */
+  async function changeRole(
+    actor: User | null,
+    action: "assign" | "remove",
+    input: { userId: unknown; role: unknown },
+    options: { allowRemovingLastHolder?: boolean } = {},
+  ): Promise<Result<{ user: User }>> {
+    if (!roleModel.isRole(input.role)) return fail("INVALID_ROLE");
+    const role = input.role;
+
+    if (actor) {
+      // Roles that can themselves manage roles ("*" or roles:assign) are
+      // handled only by full admins, so role-management power cannot spread
+      // from one compromised moderator account to others.
+      if (roleModel.protectedRoles.has(role) && !actor.permissions.includes("*")) {
+        return fail("PERMISSION_DENIED", {
+          message: "Only a full admin can give or take a role that manages roles.",
+        });
+      }
+
+      // No escalation: every permission of the role must be one the actor has.
+      if (!canManageRole(actor.permissions, roleModel.roles.get(role) ?? [])) {
+        return fail("PERMISSION_DENIED", {
+          message: "You can only give or take roles whose permissions you have yourself.",
+        });
+      }
+    }
+
+    const target =
+      typeof input.userId === "string" && input.userId.length <= 64 ? await db.findUserById(input.userId) : null;
+    if (!target) return fail("USER_NOT_FOUND");
+
+    if (action === "assign") {
+      await db.addUserRole(target.id, role, actor?.id ?? null);
+    } else {
+      const outcome = await db.removeUserRole(target.id, role, {
+        keepAtLeastOne: roleModel.protectedRoles.has(role) && options.allowRemovingLastHolder !== true,
+      });
+      if (outcome === "last-holder") return fail("LAST_ADMIN");
+    }
+
+    const updated = await db.findUserById(target.id);
+    return updated ? ok({ user: toUser(updated) }) : fail("USER_NOT_FOUND");
   }
 
   const api = {
@@ -215,9 +362,11 @@ export function createAuth(config: RusAuthConfig) {
             await tx.deleteUser(existing.id);
           }
 
-          return ok(
-            await tx.createUser({ id, email, emailVerified: false, name, passwordHash }),
-          );
+          const user = await tx.createUser({ id, email, emailVerified: false, name, passwordHash });
+
+          for (const role of roleModel.defaultRoles) await tx.addUserRole(user.id, role, null);
+
+          return ok({ ...user, roles: [...roleModel.defaultRoles] });
         });
 
         if (!outcome.ok) return outcome;
@@ -638,6 +787,59 @@ export function createAuth(config: RusAuthConfig) {
       });
     },
 
+    /* ---------------------- Roles and permissions -------------------- */
+
+    /**
+     * Checks a session against a rule: any of `role`, all of `permission`.
+     * Returns UNAUTHORIZED (not signed in) or PERMISSION_DENIED.
+     *
+     * ```ts
+     * const access = await auth.api.authorize(token, { permission: "product:create" });
+     * ```
+     */
+    authorize: (token: unknown, rule: AccessRule) => authorizeToken(token, rule),
+
+    /** Lists users, newest first. Needs "users:read". */
+    async listUsers(
+      token: unknown,
+      input: { role?: unknown; search?: unknown; includeUnverified?: unknown; limit?: unknown; cursor?: unknown } = {},
+    ): Promise<Result<UserPage>> {
+      const access = await authorizeToken(token, { permission: BUILT_IN_PERMISSIONS.usersRead });
+      if (!access.ok) return access;
+      return listUsersInternal(input);
+    },
+
+    /** One user by id. Needs "users:read". */
+    async getUser(token: unknown, input: { userId: unknown }): Promise<Result<{ user: User }>> {
+      const access = await authorizeToken(token, { permission: BUILT_IN_PERMISSIONS.usersRead });
+      if (!access.ok) return access;
+
+      const user = typeof input.userId === "string" && input.userId.length <= 64 ? await db.findUserById(input.userId) : null;
+      return user ? ok({ user: toUser(user) }) : fail("USER_NOT_FOUND");
+    },
+
+    /**
+     * Gives a role. Needs "roles:assign", and the actor must have every
+     * permission of that role (no escalation). Roles that manage roles
+     * ("*" or roles:assign) can only be given by a full admin ("*").
+     * Takes effect immediately, on existing sessions too.
+     */
+    async assignRole(token: unknown, input: { userId: unknown; role: unknown }): Promise<Result<{ user: User }>> {
+      const access = await authorizeToken(token, { permission: BUILT_IN_PERMISSIONS.rolesAssign });
+      if (!access.ok) return access;
+      return changeRole(access.data.user, "assign", input);
+    },
+
+    /**
+     * Takes a role away. Same rules as assignRole. The last holder of an
+     * admin-type role ("*" or roles:assign) cannot lose it (LAST_ADMIN).
+     */
+    async removeRole(token: unknown, input: { userId: unknown; role: unknown }): Promise<Result<{ user: User }>> {
+      const access = await authorizeToken(token, { permission: BUILT_IN_PERMISSIONS.rolesAssign });
+      if (!access.ok) return access;
+      return changeRole(access.data.user, "remove", input);
+    },
+
     /* --------------------------- Maintenance ------------------------- */
 
     /**
@@ -654,8 +856,34 @@ export function createAuth(config: RusAuthConfig) {
     },
   };
 
+  /**
+   * Trusted server-side operations with no session or permission checks:
+   * create the first admin from a script, seed data, run jobs. Never wire
+   * these to a client request.
+   */
+  const admin = {
+    assignRole: (userId: string, role: string) => changeRole(null, "assign", { userId, role }),
+    removeRole: (userId: string, role: string, options: { allowRemovingLastHolder?: boolean } = {}) =>
+      changeRole(null, "remove", { userId, role }, options),
+    listUsers: (input: { role?: string; search?: string; includeUnverified?: boolean; limit?: number; cursor?: string } = {}) =>
+      listUsersInternal(input),
+    async getUser(userId: string): Promise<Result<{ user: User }>> {
+      const user = await db.findUserById(userId);
+      return user ? ok({ user: toUser(user) }) : fail("USER_NOT_FOUND");
+    },
+    async findUserByEmail(email: string): Promise<Result<{ user: User }>> {
+      const user = await db.findUserByEmail(normalizeEmail(email));
+      return user ? ok({ user: toUser(user) }) : fail("USER_NOT_FOUND");
+    },
+  };
+
   return {
     api,
+    admin,
+    roles: {
+      names: [...roleModel.roles.keys()],
+      permissionsOf: (role: string) => [...(roleModel.roles.get(role) ?? [])],
+    },
     options: {
       session: sessionOptions,
       verification: verificationOptions,

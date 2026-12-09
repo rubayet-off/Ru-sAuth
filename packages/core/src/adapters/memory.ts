@@ -23,11 +23,21 @@ export function memoryAdapter(options: { now?: () => Date } = {}): DatabaseAdapt
   const sessions = new Map<string, SessionRecord>();
   const verifications = new Map<string, VerificationRecord>();
   const windows = new Map<string, { count: number; resetAt: Date }>();
+  const roles = new Map<string, Set<string>>();
 
   const copy = <T extends object>(value: T | undefined | null): T | null =>
     value ? structuredClone(value) : null;
 
+  /** A user record with its current roles attached. */
+  function withRoles(user: UserRecord | undefined | null): UserRecord | null {
+    if (!user) return null;
+    const record = structuredClone(user);
+    record.roles = [...(roles.get(user.id) ?? [])];
+    return record;
+  }
+
   function removeUserData(userId: string) {
+    roles.delete(userId);
     for (const [id, s] of sessions) if (s.userId === userId) sessions.delete(id);
     for (const [id, v] of verifications) if (v.userId === userId) verifications.delete(id);
   }
@@ -38,11 +48,11 @@ export function memoryAdapter(options: { now?: () => Date } = {}): DatabaseAdapt
     transaction: (fn) => fn(adapter),
 
     async findUserById(id) {
-      return copy(users.get(id));
+      return withRoles(users.get(id));
     },
 
     async findUserByEmail(email) {
-      for (const user of users.values()) if (user.email === email) return copy(user);
+      for (const user of users.values()) if (user.email === email) return withRoles(user);
       return null;
     },
 
@@ -52,10 +62,10 @@ export function memoryAdapter(options: { now?: () => Date } = {}): DatabaseAdapt
       }
 
       const time = now();
-      const record: UserRecord = { ...input, image: null, createdAt: time, updatedAt: time };
+      const record: UserRecord = { ...input, image: null, roles: [], createdAt: time, updatedAt: time };
       users.set(record.id, record);
 
-      return copy(record)!;
+      return withRoles(record)!;
     },
 
     async updateUser(id, patch) {
@@ -69,7 +79,7 @@ export function memoryAdapter(options: { now?: () => Date } = {}): DatabaseAdapt
       }
 
       Object.assign(user, patch, { updatedAt: now() });
-      return copy(user);
+      return withRoles(user);
     },
 
     async deleteUser(id) {
@@ -151,6 +161,50 @@ export function memoryAdapter(options: { now?: () => Date } = {}): DatabaseAdapt
       for (const [id, v] of verifications) {
         if (v.userId === userId && (!purpose || v.purpose === purpose)) verifications.delete(id);
       }
+    },
+
+    async addUserRole(userId, role) {
+      if (!users.has(userId)) return false;
+      const set = roles.get(userId) ?? new Set<string>();
+      if (set.has(role)) return false;
+      set.add(role);
+      roles.set(userId, set);
+      return true;
+    },
+
+    async removeUserRole(userId, role, { keepAtLeastOne }) {
+      const set = roles.get(userId);
+      if (!set?.has(role)) return "not-found";
+
+      if (keepAtLeastOne) {
+        let holders = 0;
+        for (const s of roles.values()) if (s.has(role)) holders += 1;
+        if (holders <= 1) return "last-holder";
+      }
+
+      set.delete(role);
+      return "removed";
+    },
+
+    async listUsers(query) {
+      const search = query.search?.toLowerCase();
+
+      return [...users.values()]
+        .filter((u) => query.includeUnverified || u.emailVerified)
+        .filter((u) => !query.role || roles.get(u.id)?.has(query.role))
+        .filter(
+          (u) =>
+            !search || u.email.includes(search) || (u.name?.toLowerCase().includes(search) ?? false),
+        )
+        .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || (a.id < b.id ? 1 : -1))
+        .filter(
+          (u) =>
+            !query.cursor ||
+            u.createdAt < query.cursor.createdAt ||
+            (u.createdAt.getTime() === query.cursor.createdAt.getTime() && u.id < query.cursor.id),
+        )
+        .slice(0, query.limit)
+        .map((u) => withRoles(u)!);
     },
 
     async hitRateLimit(key, windowMs) {

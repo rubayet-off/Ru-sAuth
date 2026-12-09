@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 
-import type { Session, User } from "@rusauth/core";
+import type { AccessRule, Session, User } from "@rusauth/core";
 import type { RusAuthHandler } from "@rusauth/core/http";
 
 export interface NodeAdapterOptions {
@@ -165,26 +165,27 @@ export interface AuthLocals {
 
 /**
  * Express middleware: continues with `res.locals.auth = { user, session }`,
- * or answers 401 JSON when not signed in.
+ * or answers 401 (not signed in) / 403 (rule not met) as JSON.
  *
  * ```ts
  * app.get("/api/me", requireSession(handler), (req, res) => res.json(res.locals.auth.user));
+ * app.post("/api/products", requireSession(handler, { permission: "product:create" }), createProduct);
  * ```
  */
-export function requireSession(handler: RusAuthHandler) {
+export function requireSession(handler: RusAuthHandler, rule: AccessRule = {}) {
   return async (
     req: IncomingMessage,
     res: ServerResponse & { locals?: Record<string, unknown> },
     next: Next,
   ): Promise<void> => {
     try {
-      const result = await getSession(handler, req);
+      const result = await handler.authorize(toHeaders(req), rule);
 
       if (!result.ok) {
-        res.statusCode = 401;
+        res.statusCode = result.error.status;
         res.setHeader("Content-Type", "application/json; charset=utf-8");
         res.setHeader("Cache-Control", "no-store");
-        res.end(JSON.stringify({ error: { code: "UNAUTHORIZED", message: result.error.message } }));
+        res.end(JSON.stringify({ error: { code: result.error.code, message: result.error.message } }));
         return;
       }
 
@@ -195,3 +196,12 @@ export function requireSession(handler: RusAuthHandler) {
     }
   };
 }
+
+/** Middleware: signed in and has at least one of the roles. */
+export const requireRole = (handler: RusAuthHandler, role: string | string[]) => requireSession(handler, { role });
+
+/** Middleware: signed in and has every listed permission. */
+export const requirePermission = (handler: RusAuthHandler, permission: string | string[]) =>
+  requireSession(handler, { permission });
+
+export { hasPermission, hasRole } from "@rusauth/core";

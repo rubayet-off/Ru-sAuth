@@ -311,3 +311,44 @@ describe("http handler: server-side getSession", () => {
     assert.ok(!planted.ok, "with an https baseURL, only __Host- counts");
   });
 });
+
+describe("http handler: roles", () => {
+  test("/session includes roles and permissions; admin routes need permission", async () => {
+    const h = await httpSetup();
+    const verified = await h.signUpAndVerify("boss@example.com");
+    const bossId = verified.json.data.user.id as string;
+
+    const session = await h.call("GET", "/session");
+    assert.deepEqual(session.json.data.user.roles, ["user"]);
+    assert.deepEqual(session.json.data.user.permissions, []);
+
+    const denied = await h.call("GET", "/admin/users");
+    assert.equal(denied.response.status, 403);
+    assert.equal(denied.json.error.code, "PERMISSION_DENIED");
+
+    await h.auth.admin.assignRole(bossId, "admin");
+
+    const list = await h.call("GET", "/admin/users?limit=5");
+    assert.equal(list.response.status, 200);
+    assert.equal(list.json.data.users[0].email, "boss@example.com");
+
+    const one = await h.call("GET", `/admin/user?userId=${bossId}`);
+    assert.equal(one.json.data.user.id, bossId);
+
+    const bad = await h.call("POST", "/admin/roles/assign", { userId: bossId, role: "wizard" });
+    assert.equal(bad.response.status, 400);
+    assert.equal(bad.json.error.code, "INVALID_ROLE");
+
+    const last = await h.call("POST", "/admin/roles/remove", { userId: bossId, role: "admin" });
+    assert.equal(last.response.status, 409);
+    assert.equal(last.json.error.code, "LAST_ADMIN");
+  });
+
+  test("admin routes without a session are 401 and clear a stale cookie", async () => {
+    const h = await httpSetup();
+    h.setCookie(`__Host-rusauth.session=${"y".repeat(43)}`);
+    const result = await h.call("GET", "/admin/users");
+    assert.equal(result.response.status, 401);
+    assert.match(result.setCookie!, /Max-Age=0/);
+  });
+});

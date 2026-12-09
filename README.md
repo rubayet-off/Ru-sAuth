@@ -24,7 +24,10 @@ Button in any UI ──> @rusauth/client ──HTTP──> @rusauth/next or /exp
 
 1. **Core** ✅ sign up, email codes, sign in, sessions, forgot / change / add password
 2. **Handlers and client** ✅ HTTP handler, Next.js and Express adapters, `@rusauth/client`
-3. **Accounts:** Google sign-in, email and name changes, profile photo, account deletion, roles
+3. **Accounts**
+   - 3a ✅ Roles and permissions (RBAC): customer / seller / admin or any roles you define
+   - 3b Google sign-in, name and email changes, account deletion
+   - 3c Profile photo (Cloudinary)
 4. **Website:** homepage, documentation and demo built on the published packages
 5. **1.0:** migration CLI, independent security review, MFA (TOTP), then passkeys
 

@@ -17,6 +17,10 @@ export const ERROR_STATUS = {
   PASSWORD_NOT_SET: 409,
   PASSWORD_ALREADY_SET: 409,
   SESSION_NOT_FOUND: 404,
+  PERMISSION_DENIED: 403,
+  USER_NOT_FOUND: 404,
+  INVALID_ROLE: 400,
+  LAST_ADMIN: 409,
   /** HTTP layer: the request came from an origin that is not allowed. */
   FORBIDDEN: 403,
   /** HTTP layer: no such route. */
@@ -43,6 +47,10 @@ const DEFAULT_MESSAGES: Record<AuthErrorCode, string> = {
   PASSWORD_NOT_SET: "This account does not have a password yet.",
   PASSWORD_ALREADY_SET: "This account already has a password.",
   SESSION_NOT_FOUND: "That session does not exist.",
+  PERMISSION_DENIED: "You do not have permission to do this.",
+  USER_NOT_FOUND: "That user does not exist.",
+  INVALID_ROLE: "That role does not exist.",
+  LAST_ADMIN: "This is the last user with this role; give it to someone else first.",
   FORBIDDEN: "This request is not allowed from this origin.",
   NOT_FOUND: "Not found.",
   PAYLOAD_TOO_LARGE: "The request body is too large.",

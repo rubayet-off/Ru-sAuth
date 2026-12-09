@@ -67,7 +67,26 @@ export default async function ProfilePage() {
 }
 ```
 
-The same call works in Server Actions and Route Handlers. To protect many pages at once,
+For role-based pages:
+
+```tsx
+// app/seller/page.tsx
+import { redirect } from "next/navigation";
+import { authorizeServer } from "@rusauth/next";
+import { authHandler } from "@/lib/auth";
+
+export default async function SellerDashboard() {
+  const access = await authorizeServer(authHandler, { role: "seller" });
+  if (!access.ok) redirect(access.reason === "unauthenticated" ? "/login" : "/");
+
+  return <h1>Your shop</h1>;
+}
+```
+
+`authorizeServer` also takes `{ permission: "product:create" }`. `hasRole` and
+`hasPermission` are exported for showing or hiding parts of a page.
+
+The same calls work in Server Actions and Route Handlers. To protect many pages at once,
 call `authHandler.getSession(request.headers)` in `proxy.ts` (`middleware.ts` before
 Next.js 16).
 

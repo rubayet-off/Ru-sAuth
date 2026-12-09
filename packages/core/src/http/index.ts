@@ -1,4 +1,4 @@
-import type { RusAuth } from "../auth.ts";
+import type { AccessRule, RusAuth } from "../auth.ts";
 import { fail, type AuthErrorBody, type Result } from "../errors.ts";
 import type { IssuedSession } from "../sessions.ts";
 import type { RequestContext } from "../types.ts";
@@ -97,6 +97,7 @@ type Json = Record<string, unknown>;
 
 interface RouteContext {
   request: Request;
+  url: URL;
   body: Json;
   token: string | null;
   context: RequestContext;
@@ -352,6 +353,39 @@ export function createHandler(auth: RusAuth, options: HandlerOptions = {}) {
         return { result };
       },
     },
+    "/admin/users": {
+      method: "GET",
+      run: async ({ token, url }) => {
+        const q = url.searchParams;
+        return {
+          result: await api.listUsers(token, {
+            role: q.get("role") ?? undefined,
+            search: q.get("search") ?? undefined,
+            includeUnverified: q.get("includeUnverified") === "true",
+            limit: q.get("limit") ?? undefined,
+            cursor: q.get("cursor") ?? undefined,
+          }),
+        };
+      },
+    },
+    "/admin/user": {
+      method: "GET",
+      run: async ({ token, url }) => ({
+        result: await api.getUser(token, { userId: url.searchParams.get("userId") }),
+      }),
+    },
+    "/admin/roles/assign": {
+      method: "POST",
+      run: async ({ token, body }) => ({
+        result: await api.assignRole(token, { userId: body.userId, role: body.role }),
+      }),
+    },
+    "/admin/roles/remove": {
+      method: "POST",
+      run: async ({ token, body }) => ({
+        result: await api.removeRole(token, { userId: body.userId, role: body.role }),
+      }),
+    },
     "/password/add": {
       method: "POST",
       run: async ({ token, body, context }) => {
@@ -466,7 +500,10 @@ export function createHandler(auth: RusAuth, options: HandlerOptions = {}) {
       };
 
       const token = getToken(request.headers, secure);
-      const outcome = await route.run({ request, body, token, context, bearerMode });
+      const outcome = await route.run({ request, url, body, token, context, bearerMode });
+
+      // Any route that finds the session gone also removes the stale cookie.
+      if (!outcome.result.ok && outcome.result.error.code === "UNAUTHORIZED") outcome.clear = true;
 
       // Cookies are only touched for browser (cookie) clients.
       let cookie: string | undefined;
@@ -516,6 +553,11 @@ export function createHandler(auth: RusAuth, options: HandlerOptions = {}) {
      * (baseURL or cookie.secure), only the protected __Host- cookie counts.
      */
     getSession: (headers: Headers) => api.getSession(getToken(headers, knownSecure)),
+    /**
+     * Session + role/permission check for server-side code. Fails with
+     * UNAUTHORIZED (not signed in) or PERMISSION_DENIED.
+     */
+    authorize: (headers: Headers, rule: AccessRule) => api.authorize(getToken(headers, knownSecure), rule),
   };
 }
 
