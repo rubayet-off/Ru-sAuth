@@ -1,0 +1,43 @@
+{
+  "name": "@rusauth/client",
+  "version": "0.1.0",
+  "description": "Framework-free client for RusAuth: call sign up, sign in, codes and sessions from any frontend or app.",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "exports": {
+    ".": {
+      "rusauth-source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json && node ../../scripts/fix-dts.mjs dist",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --conditions=rusauth-source --test --test-reporter=spec test/*.test.ts"
+  },
+  "devDependencies": {
+    "@rusauth/core": "^0.1.0",
+    "@rusauth/express": "^0.1.0",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.0"
+  },
+  "engines": {
+    "node": ">=20.19"
+  },
+  "keywords": [
+    "authentication",
+    "auth",
+    "rusauth",
+    "client",
+    "react",
+    "vue",
+    "browser"
+  ]
+}

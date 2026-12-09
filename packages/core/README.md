@@ -148,8 +148,21 @@ app.post("/sign-in", async (req, res) => {
 });
 ```
 
-Ready-made handlers for Next.js and Express, and a browser client, are coming in the
-next release, so you will not need to write these routes yourself.
+You rarely need to write these routes yourself: `@rusauth/core/http` turns the engine
+into a ready-made HTTP API (sessions in HttpOnly cookies, CSRF and CORS checks, body
+limits), and the adapters mount it in one line:
+
+```ts
+import { createHandler } from "@rusauth/core/http";
+const authHandler = createHandler(auth, { baseURL: "https://myapp.com" });
+
+// Next.js:  export const { GET, POST, OPTIONS } = toNextHandler(authHandler);  (@rusauth/next)
+// Express:  app.use("/api/auth", toNodeHandler(authHandler));                 (@rusauth/express)
+// Anything that speaks web Request/Response (Hono, Bun, Deno, Remix, SvelteKit):
+//           (request) => authHandler.handle(request)
+```
+
+Then call it from the browser with `@rusauth/client`.
 
 ## All functions
 

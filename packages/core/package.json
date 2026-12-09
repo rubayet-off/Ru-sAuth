@@ -12,27 +12,36 @@
   ],
   "exports": {
     ".": {
+      "rusauth-source": "./src/index.ts",
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
     "./postgres": {
+      "rusauth-source": "./src/adapters/postgres.ts",
       "types": "./dist/adapters/postgres.d.ts",
       "default": "./dist/adapters/postgres.js"
     },
     "./memory": {
+      "rusauth-source": "./src/adapters/memory.ts",
       "types": "./dist/adapters/memory.d.ts",
       "default": "./dist/adapters/memory.js"
     },
     "./email": {
+      "rusauth-source": "./src/email/index.ts",
       "types": "./dist/email/index.d.ts",
       "default": "./dist/email/index.js"
+    },
+    "./http": {
+      "rusauth-source": "./src/http/index.ts",
+      "types": "./dist/http/index.d.ts",
+      "default": "./dist/http/index.js"
     },
     "./package.json": "./package.json"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && node ../../scripts/fix-dts.mjs dist",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --test --test-reporter=spec test/*.test.ts"
+    "test": "node --conditions=rusauth-source --test --test-reporter=spec test/*.test.ts"
   },
   "peerDependencies": {
     "@node-rs/argon2": "^2.0.0"
@@ -43,7 +52,7 @@
     }
   },
   "devDependencies": {
-    "@node-rs/argon2": "^2.2.2",
+    "@node-rs/argon2": "^2.0.0",
     "@types/node": "^22.0.0",
     "typescript": "^5.8.0"
   },

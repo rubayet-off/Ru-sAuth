@@ -17,6 +17,14 @@ export const ERROR_STATUS = {
   PASSWORD_NOT_SET: 409,
   PASSWORD_ALREADY_SET: 409,
   SESSION_NOT_FOUND: 404,
+  /** HTTP layer: the request came from an origin that is not allowed. */
+  FORBIDDEN: 403,
+  /** HTTP layer: no such route. */
+  NOT_FOUND: 404,
+  /** HTTP layer: body too large. */
+  PAYLOAD_TOO_LARGE: 413,
+  /** HTTP layer: unexpected server failure (details are logged, never sent). */
+  INTERNAL_ERROR: 500,
 } as const;
 
 export type AuthErrorCode = keyof typeof ERROR_STATUS;
@@ -35,6 +43,10 @@ const DEFAULT_MESSAGES: Record<AuthErrorCode, string> = {
   PASSWORD_NOT_SET: "This account does not have a password yet.",
   PASSWORD_ALREADY_SET: "This account already has a password.",
   SESSION_NOT_FOUND: "That session does not exist.",
+  FORBIDDEN: "This request is not allowed from this origin.",
+  NOT_FOUND: "Not found.",
+  PAYLOAD_TOO_LARGE: "The request body is too large.",
+  INTERNAL_ERROR: "Something went wrong. Please try again.",
 };
 
 export interface AuthErrorBody {

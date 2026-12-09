@@ -1,0 +1,254 @@
+/**
+ * @rusauth/client: call a RusAuth server from any frontend (React, Vue,
+ * Svelte, plain JS) or from a mobile/desktop app. No dependencies.
+ */
+
+/* ------------------------------------------------------------------ */
+/* Types (dates arrive as ISO strings over JSON)                       */
+/* ------------------------------------------------------------------ */
+
+export interface ClientUser {
+  id: string;
+  email: string;
+  emailVerified: boolean;
+  name: string | null;
+  image: string | null;
+  hasPassword: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ClientSession {
+  id: string;
+  userId: string;
+  createdAt: string;
+  expiresAt: string;
+  lastActiveAt: string;
+  ipAddress: string | null;
+  userAgent: string | null;
+}
+
+export interface Challenge {
+  verificationId: string;
+  expiresAt: string;
+  resendAvailableAt: string;
+}
+
+export interface ClientError {
+  /** A server error code (see @rusauth/core), or NETWORK_ERROR / BAD_RESPONSE. */
+  code: string;
+  message: string;
+  /** HTTP status; 0 when the server could not be reached. */
+  status: number;
+  retryAfter?: number;
+  details?: Record<string, unknown>;
+}
+
+export type ClientResult<T> = { ok: true; data: T } | { ok: false; error: ClientError };
+
+/** Where a bearer-mode client keeps its token (e.g. SecureStore on mobile). */
+export interface TokenStorage {
+  get(): string | null | Promise<string | null>;
+  set(token: string | null): void | Promise<void>;
+}
+
+export interface ClientOptions {
+  /** Default "/api/auth". A full URL when the API is on another origin. */
+  baseURL?: string;
+  /**
+   * "cookie" (default, browsers): the session lives in an HttpOnly cookie the
+   * client never sees. "bearer" (apps, scripts): the token is kept in
+   * `tokenStorage` and sent as Authorization. The server must allow bearer.
+   */
+  mode?: "cookie" | "bearer";
+  tokenStorage?: TokenStorage;
+  fetch?: typeof fetch;
+  /** Extra headers on every request. */
+  headers?: Record<string, string>;
+}
+
+/* ------------------------------------------------------------------ */
+/* Client                                                              */
+/* ------------------------------------------------------------------ */
+
+const CHANNEL = "rusauth";
+
+export function createAuthClient(options: ClientOptions = {}) {
+  const baseURL = (options.baseURL ?? "/api/auth").replace(/\/+$/, "");
+  const mode = options.mode ?? "cookie";
+  const doFetch = options.fetch ?? ((...args: Parameters<typeof fetch>) => fetch(...args));
+
+  if (mode === "bearer" && !options.tokenStorage) {
+    throw new Error("[rusauth] Bearer mode needs `tokenStorage`.");
+  }
+
+  /* ------------------------ change events ------------------------ */
+
+  const listeners = new Set<() => void>();
+  const channel =
+    typeof BroadcastChannel !== "undefined" ? new BroadcastChannel(CHANNEL) : null;
+
+  channel?.addEventListener("message", () => {
+    for (const listener of listeners) listener();
+  });
+
+  /** Tells this tab and every other tab that the session changed. */
+  function emitChange() {
+    for (const listener of listeners) listener();
+    channel?.postMessage("session-changed");
+  }
+
+  /* --------------------------- request ---------------------------- */
+
+  async function request<T>(method: "GET" | "POST", path: string, body?: unknown): Promise<ClientResult<T>> {
+    const headers: Record<string, string> = { ...options.headers };
+
+    if (method === "POST") headers["Content-Type"] = "application/json";
+
+    if (mode === "bearer") {
+      headers["RusAuth-Session-Mode"] = "bearer";
+      const token = await options.tokenStorage!.get();
+      if (token) headers.Authorization = `Bearer ${token}`;
+    }
+
+    let response: Response;
+
+    try {
+      response = await doFetch(`${baseURL}${path}`, {
+        method,
+        headers,
+        credentials: mode === "cookie" ? "include" : "omit",
+        cache: "no-store",
+        ...(method === "POST" ? { body: JSON.stringify(body ?? {}) } : {}),
+      });
+    } catch {
+      return {
+        ok: false,
+        error: { code: "NETWORK_ERROR", message: "Could not reach the server. Check your connection.", status: 0 },
+      };
+    }
+
+    type Payload = { data?: T; error?: Omit<ClientError, "status"> };
+    let payload: Payload | null;
+
+    try {
+      payload = (await response.json()) as Payload | null;
+    } catch {
+      payload = null;
+    }
+
+    if (response.ok && payload && "data" in payload) {
+      return { ok: true, data: payload.data as T };
+    }
+
+    if (payload?.error?.code) {
+      if (response.status === 401 && mode === "bearer") await options.tokenStorage!.set(null);
+      return { ok: false, error: { ...payload.error, status: response.status } };
+    }
+
+    return {
+      ok: false,
+      error: { code: "BAD_RESPONSE", message: "Unexpected response from the server.", status: response.status },
+    };
+  }
+
+  /** Stores the bearer token from a sign-in response and notifies tabs. */
+  async function afterSignIn<T extends { session?: { token?: string } | null }>(
+    result: ClientResult<T>,
+  ): Promise<ClientResult<T>> {
+    if (result.ok) {
+      if (mode === "bearer" && result.data.session?.token) {
+        await options.tokenStorage!.set(result.data.session.token);
+      }
+      if (result.data.session) emitChange();
+    }
+    return result;
+  }
+
+  async function afterSignOut<T>(result: ClientResult<T>): Promise<ClientResult<T>> {
+    if (result.ok) {
+      if (mode === "bearer") await options.tokenStorage!.set(null);
+      emitChange();
+    }
+    return result;
+  }
+
+  type SignedIn = { user: ClientUser; session: (ClientSession & { token?: string }) | null };
+
+  return {
+    /** Creates an account and emails a code. Next: verifyEmail(). */
+    signUp: (input: { email: string; password: string; name?: string }) =>
+      request<{ user: ClientUser; verification: Challenge; emailSent: boolean }>("POST", "/sign-up", input),
+
+    /** Confirms the email; signs in unless the server disabled it. */
+    verifyEmail: async (input: { verificationId: string; code: string }) =>
+      afterSignIn(await request<SignedIn>("POST", "/verify-email", input)),
+
+    /** Sends a new code (60 s cooldown). Use the returned verificationId from now on. */
+    resendCode: (input: { verificationId: string }) =>
+      request<{ verification: Challenge }>("POST", "/resend-code", input),
+
+    /**
+     * Signs in. On `EMAIL_NOT_VERIFIED`, `error.details.verification` holds the
+     * challenge for the code screen.
+     */
+    signIn: async (input: { email: string; password: string }) =>
+      afterSignIn(await request<SignedIn>("POST", "/sign-in", input)),
+
+    signOut: async () => afterSignOut(await request<{ signedOut: true }>("POST", "/sign-out")),
+
+    /** The current user and session, or UNAUTHORIZED. Also refreshes the cookie. */
+    getSession: () => request<{ user: ClientUser; session: ClientSession }>("GET", "/session"),
+
+    listSessions: () =>
+      request<{ sessions: (ClientSession & { current: boolean })[] }>("GET", "/sessions"),
+
+    revokeSession: async (input: { sessionId: string }) => {
+      const result = await request<{ revoked: true; current: boolean }>("POST", "/sessions/revoke", input);
+      if (result.ok && result.data.current) return afterSignOut(result);
+      return result;
+    },
+
+    revokeOtherSessions: () => request<{ revoked: number }>("POST", "/sessions/revoke-others"),
+
+    /** Same answer whether or not the account exists. */
+    forgotPassword: (input: { email: string }) =>
+      request<{ verification: Challenge }>("POST", "/password/forgot", input),
+
+    /** Checks a reset code without using it (for a separate "new password" page). */
+    checkResetCode: (input: { verificationId: string; code: string }) =>
+      request<{ valid: true }>("POST", "/password/check-code", input),
+
+    /** Sets the new password. Signs out every device, including this one. */
+    resetPassword: async (input: { verificationId: string; code: string; newPassword: string }) =>
+      afterSignOut(await request<{ user: ClientUser }>("POST", "/password/reset", input)),
+
+    changePassword: (input: { currentPassword: string; newPassword: string; revokeOtherSessions?: boolean }) =>
+      request<{ revokedSessions: number }>("POST", "/password/change", input),
+
+    /** For accounts without a password (e.g. Google sign-in): emails a code. */
+    requestAddPassword: () =>
+      request<{ verification: Challenge; emailSent: boolean }>("POST", "/password/add/request"),
+
+    addPassword: (input: { verificationId: string; code: string; newPassword: string }) =>
+      request<{ revokedSessions: number }>("POST", "/password/add", input),
+
+    /**
+     * Runs `listener` whenever the session may have changed: sign in or out
+     * in this tab or any other tab. Re-read the session in the listener.
+     * Returns an unsubscribe function.
+     */
+    subscribe(listener: () => void): () => void {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+
+    /** Stops listening to other tabs (e.g. when unmounting an app). */
+    close() {
+      listeners.clear();
+      channel?.close();
+    },
+  };
+}
+
+export type AuthClient = ReturnType<typeof createAuthClient>;

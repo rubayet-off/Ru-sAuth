@@ -7,16 +7,23 @@ Your database, your email provider, your UI. RusAuth does the security.
 
 | Package | What it is | Status |
 | --- | --- | --- |
-| [`@rusauth/core`](packages/core) | The engine: sign up, sign in, codes, sessions, passwords | 0.1, tested |
-| `@rusauth/next` | Ready-made Next.js route handlers | planned |
-| `@rusauth/express` | Ready-made Express routes | planned |
-| `@rusauth/client` | Browser client for any frontend (React, Vue, plain JS) | planned |
+| [`@rusauth/core`](packages/core) | The engine, plus a framework-free HTTP handler (`@rusauth/core/http`) | 0.1 |
+| [`@rusauth/next`](packages/next) | Next.js App Router: route exports and `getServerSession` | 0.1 |
+| [`@rusauth/express`](packages/express) | Express and plain Node.js | 0.1 |
+| [`@rusauth/client`](packages/client) | Any frontend (React, Vue, plain JS) or mobile app | 0.1 |
 | `apps/web` | rusauth.vercel.app: homepage, docs and live demo | planned |
+
+## How the pieces fit
+
+```
+Button in any UI ──> @rusauth/client ──HTTP──> @rusauth/next or /express ──> @rusauth/core ──> your Postgres
+                                                                              └──> your email provider
+```
 
 ## Roadmap
 
 1. **Core** ✅ sign up, email codes, sign in, sessions, forgot / change / add password
-2. **Handlers and client:** Next.js and Express adapters, `@rusauth/client`
+2. **Handlers and client** ✅ HTTP handler, Next.js and Express adapters, `@rusauth/client`
 3. **Accounts:** Google sign-in, email and name changes, profile photo, account deletion, roles
 4. **Website:** homepage, documentation and demo built on the published packages
 5. **1.0:** migration CLI, independent security review, MFA (TOTP), then passkeys

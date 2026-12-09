@@ -162,3 +162,51 @@ describe("schema", () => {
     }
   });
 });
+
+describe("argon2id (runs when @node-rs/argon2 is installed)", () => {
+  test("hash, verify and rehash check", async (t) => {
+    try {
+      await import("@node-rs/argon2" as string);
+    } catch {
+      t.skip("@node-rs/argon2 is not installed");
+      return;
+    }
+
+    const { argon2idHasher } = await import("../src/password.ts");
+    const hasher = argon2idHasher();
+    const hash = await hasher.hash(PASSWORD);
+
+    assert.ok(hash.startsWith("$argon2id$v=19$m=19456,t=2,p=1$"));
+    assert.ok(await hasher.verify(hash, PASSWORD));
+    assert.equal(await hasher.verify(hash, "wrong password"), false);
+    assert.equal(hasher.needsRehash!(hash), false);
+    assert.equal(argon2idHasher({ memoryCost: 65536 }).needsRehash!(hash), true);
+  });
+});
+
+describe("portability", () => {
+  test("server packages use no DOM-only types (they must type-check with @types/node alone)", async () => {
+    const { readdirSync, readFileSync, statSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const { fileURLToPath } = await import("node:url");
+    // fileURLToPath handles Windows drive letters and spaces (%20) correctly.
+    const roots = ["../src", "../test", "../../express/src", "../../express/test", "../../next/src"].map((p) =>
+      fileURLToPath(new URL(p, import.meta.url)),
+    );
+    const banned = /\b(BodyInit|HeadersInit|RequestInfo|ResponseInit|BufferSource|ArrayBufferView)\b/;
+    const offenders: string[] = [];
+
+    const walk = (dir: string) => {
+      for (const name of readdirSync(dir)) {
+        const path = join(dir, name);
+        if (statSync(path).isDirectory()) walk(path);
+        else if (path.endsWith(".ts") && !path.endsWith("units.test.ts") && banned.test(readFileSync(path, "utf8"))) {
+          offenders.push(path);
+        }
+      }
+    };
+    roots.forEach(walk);
+
+    assert.deepEqual(offenders, []);
+  });
+});

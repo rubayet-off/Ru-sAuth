@@ -15,6 +15,7 @@
     "rewriteRelativeImportExtensions": true,
     "isolatedModules": true,
     "skipLibCheck": true,
+    "customConditions": ["rusauth-source"],
     "declaration": true,
     "sourceMap": true
   }
