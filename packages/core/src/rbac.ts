@@ -4,10 +4,12 @@ import { RusAuthConfigError } from "./errors.ts";
  * Permissions RusAuth itself checks. Give them to your admin role (or use "*").
  * - users:read    list and view users
  * - roles:assign  give and take roles (only roles whose permissions you have)
+ * - users:delete  delete other users (only users whose permissions you have)
  */
 export const BUILT_IN_PERMISSIONS = {
   usersRead: "users:read",
   rolesAssign: "roles:assign",
+  usersDelete: "users:delete",
 } as const;
 
 /** role name → permissions. "*" means everything; "product:*" means every product permission. */

@@ -1,4 +1,6 @@
 import {
+  createCipheriv,
+  createDecipheriv,
   createHash,
   createHmac,
   hkdfSync,
@@ -38,6 +40,47 @@ export function hmac(key: Buffer, value: string): string {
   return createHmac("sha256", key).update(value).digest("hex");
 }
 
+/** base64url SHA-256, used for the PKCE code challenge (S256). */
+export function sha256Base64Url(value: string): string {
+  return createHash("sha256").update(value).digest("base64url");
+}
+
+/**
+ * Encrypts and authenticates a small value (AES-256-GCM) so it can be kept
+ * in a cookie: the browser can neither read nor change it.
+ */
+export function seal(key: Buffer, plaintext: string): string {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", key, iv);
+  const body = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+
+  return Buffer.concat([iv, cipher.getAuthTag(), body]).toString("base64url");
+}
+
+/** Opens a sealed value with any of the keys; null when it was changed or is not ours. */
+export function unseal(keys: Buffer[], sealed: string): string | null {
+  if (typeof sealed !== "string" || sealed.length > 4096) return null;
+
+  const raw = Buffer.from(sealed, "base64url");
+  if (raw.length < 29) return null;
+
+  const iv = raw.subarray(0, 12);
+  const tag = raw.subarray(12, 28);
+  const body = raw.subarray(28);
+
+  for (const key of keys) {
+    try {
+      const decipher = createDecipheriv("aes-256-gcm", key, iv);
+      decipher.setAuthTag(tag);
+      return Buffer.concat([decipher.update(body), decipher.final()]).toString("utf8");
+    } catch {
+      // Wrong key or tampered value: try the next key.
+    }
+  }
+
+  return null;
+}
+
 /** Constant-time comparison of two hex digests. */
 export function safeEqualHex(a: string, b: string): boolean {
   if (a.length !== b.length || a.length % 2 !== 0) return false;
@@ -48,7 +91,7 @@ export function safeEqualHex(a: string, b: string): boolean {
   return left.length === right.length && timingSafeEqual(left, right);
 }
 
-export type KeyPurpose = "otp" | "rate-limit" | "reset";
+export type KeyPurpose = "otp" | "rate-limit" | "reset" | "oauth";
 
 export interface KeyRing {
   /** Key used for anything new. */

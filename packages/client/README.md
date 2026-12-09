@@ -47,9 +47,16 @@ if (result.ok) {
 | `resetPassword({ verificationId, code, newPassword })` | Signs out everywhere |
 | `changePassword({ currentPassword, newPassword })` | Signs out other devices |
 | `requestAddPassword()`, `addPassword({ verificationId, code, newPassword })` | Accounts without a password |
+| `updateProfile({ name })` | |
+| `listAccounts()` | Linked providers and whether a password is set |
+| `requestConfirmationCode({ action })` | Code to the current email, for `"change-email"` / `"delete-account"` |
+| `requestEmailChange({ newEmail, confirm? })`, `confirmEmailChange({ verificationId, code })` | `confirm` is `{ password }` or `{ verificationId, code }` |
+| `deleteAccount({ confirm? })` | Signs out afterwards |
+| `oauthUrl("google", { redirectTo? })`, `signInWithOAuth("google", { redirectTo? })` | Google sign-in link / redirect |
 | `subscribe(listener)` | Called when the session changes in this or another tab |
 | `admin.listUsers({ role?, search?, limit?, cursor? })` | Needs `users:read` on the server |
 | `admin.getUser({ userId })`, `admin.assignRole({ userId, role })`, `admin.removeRole(...)` | Needs `users:read` / `roles:assign` |
+| `admin.deleteUser({ userId })` | Needs `users:delete` |
 
 ## Roles in the UI
 

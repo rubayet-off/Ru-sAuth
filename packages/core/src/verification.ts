@@ -96,7 +96,9 @@ export function createVerificationEngine(deps: VerificationDeps) {
     ): Promise<{ challenge: CodeChallenge; sent: boolean; reused: boolean }> {
       const latest = await db.findLatestVerification(input.userId, input.purpose);
 
-      if (latest && cooldownLeft(latest) > 0 && latest.expiresAt > now()) {
+      // Reuse only a code sent to the same address: asking to change email
+      // to a different address must not return the earlier address's code.
+      if (latest && latest.email === input.email && cooldownLeft(latest) > 0 && latest.expiresAt > now()) {
         return { challenge: challengeOf(latest), sent: false, reused: true };
       }
 

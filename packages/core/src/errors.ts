@@ -21,6 +21,14 @@ export const ERROR_STATUS = {
   USER_NOT_FOUND: 404,
   INVALID_ROLE: 400,
   LAST_ADMIN: 409,
+  /** A sensitive action needs a password or an email code (see details.methods). */
+  CONFIRMATION_REQUIRED: 403,
+  /** The OAuth provider sign-in failed or its state did not match. */
+  OAUTH_FAILED: 400,
+  /** The user cancelled at the OAuth provider. */
+  OAUTH_CANCELLED: 400,
+  /** The provider did not confirm the email, so it cannot be used. */
+  OAUTH_EMAIL_NOT_VERIFIED: 403,
   /** HTTP layer: the request came from an origin that is not allowed. */
   FORBIDDEN: 403,
   /** HTTP layer: no such route. */
@@ -51,6 +59,10 @@ const DEFAULT_MESSAGES: Record<AuthErrorCode, string> = {
   USER_NOT_FOUND: "That user does not exist.",
   INVALID_ROLE: "That role does not exist.",
   LAST_ADMIN: "This is the last user with this role; give it to someone else first.",
+  CONFIRMATION_REQUIRED: "Please confirm it's you to continue.",
+  OAUTH_FAILED: "Signing in with the provider failed. Please try again.",
+  OAUTH_CANCELLED: "Sign-in was cancelled.",
+  OAUTH_EMAIL_NOT_VERIFIED: "The provider has not verified this email address.",
   FORBIDDEN: "This request is not allowed from this origin.",
   NOT_FOUND: "Not found.",
   PAYLOAD_TOO_LARGE: "The request body is too large.",

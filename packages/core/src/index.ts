@@ -1,6 +1,10 @@
 export {
   createAuth,
   type AccessRule,
+  type AccountConfig,
+  type ConfirmMethod,
+  type Confirmation,
+  type SensitiveAction,
   type UserPage,
   type PendingVerification,
   type RusAuth,
@@ -41,7 +45,15 @@ export {
   type RolesConfig,
 } from "./rbac.ts";
 export {
+  safeRedirectPath,
+  type GoogleProviderConfig,
+  type OAuthConfig,
+  type OAuthProfile,
+  type OAuthProviderId,
+} from "./oauth.ts";
+export {
   UniqueViolationError,
+  type OAuthAccountRecord,
   type DatabaseAdapter,
   type ListUsersQuery,
   type EmailAdapter,

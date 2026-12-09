@@ -1,6 +1,7 @@
 import {
   UniqueViolationError,
   type DatabaseAdapter,
+  type OAuthAccountRecord,
   type SessionRecord,
   type UserRecord,
   type VerificationRecord,
@@ -24,6 +25,8 @@ export function memoryAdapter(options: { now?: () => Date } = {}): DatabaseAdapt
   const verifications = new Map<string, VerificationRecord>();
   const windows = new Map<string, { count: number; resetAt: Date }>();
   const roles = new Map<string, Set<string>>();
+  const accounts = new Map<string, OAuthAccountRecord>();
+  const accountKey = (provider: string, id: string) => `${provider}\u0000${id}`;
 
   const copy = <T extends object>(value: T | undefined | null): T | null =>
     value ? structuredClone(value) : null;
@@ -38,6 +41,7 @@ export function memoryAdapter(options: { now?: () => Date } = {}): DatabaseAdapt
 
   function removeUserData(userId: string) {
     roles.delete(userId);
+    for (const [key, a] of accounts) if (a.userId === userId) accounts.delete(key);
     for (const [id, s] of sessions) if (s.userId === userId) sessions.delete(id);
     for (const [id, v] of verifications) if (v.userId === userId) verifications.delete(id);
   }
@@ -205,6 +209,21 @@ export function memoryAdapter(options: { now?: () => Date } = {}): DatabaseAdapt
         )
         .slice(0, query.limit)
         .map((u) => withRoles(u)!);
+    },
+
+    async findOAuthAccount(provider, providerAccountId) {
+      return copy(accounts.get(accountKey(provider, providerAccountId)));
+    },
+
+    async createOAuthAccount(record) {
+      const key = accountKey(record.provider, record.providerAccountId);
+      if (accounts.has(key)) throw new UniqueViolationError("oauth account");
+      if (!users.has(record.userId)) throw new Error("User does not exist");
+      accounts.set(key, structuredClone(record));
+    },
+
+    async listUserOAuthAccounts(userId) {
+      return [...accounts.values()].filter((a) => a.userId === userId).map((a) => copy(a)!);
     },
 
     async hitRateLimit(key, windowMs) {

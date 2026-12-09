@@ -282,3 +282,45 @@ describe("roles end to end", () => {
     }
   });
 });
+
+describe("account end to end", () => {
+  test("rename, change email with an emailed code, then delete", async () => {
+    const client = createAuthClient({ baseURL: `${baseURL}/api/auth`, fetch: browserFetch() });
+
+    const signUp = await client.signUp({ email: "acct-e2e@example.com", password: PASSWORD });
+    assert.ok(signUp.ok);
+    assert.ok((await client.verifyEmail({ verificationId: signUp.data.verification.verificationId, code: lastCode() })).ok);
+
+    const renamed = await client.updateProfile({ name: "Rubayet" });
+    assert.ok(renamed.ok && renamed.data.user.name === "Rubayet");
+
+    const needs = await client.requestEmailChange({ newEmail: "acct-e2e-2@example.com" });
+    assert.ok(!needs.ok && needs.error.code === "CONFIRMATION_REQUIRED");
+    assert.deepEqual(needs.error.details?.methods, ["password", "email-code"]);
+
+    const code = await client.requestConfirmationCode({ action: "change-email" });
+    assert.ok(code.ok);
+    const requested = await client.requestEmailChange({
+      newEmail: "acct-e2e-2@example.com",
+      confirm: { verificationId: code.data.verification.verificationId, code: lastCode() },
+    });
+    assert.ok(requested.ok);
+    const changed = await client.confirmEmailChange({ verificationId: requested.data.verification.verificationId, code: lastCode() });
+    assert.ok(changed.ok && changed.data.user.email === "acct-e2e-2@example.com");
+
+    let notified = 0;
+    client.subscribe(() => (notified += 1));
+    const deleted = await client.deleteAccount({ confirm: { password: PASSWORD } });
+    assert.ok(deleted.ok);
+    assert.equal(notified, 1);
+    assert.ok(!(await client.getSession()).ok);
+    client.close();
+  });
+
+  test("oauthUrl points at the handler route", () => {
+    const client = createAuthClient({ baseURL: "https://api.example.com/api/auth/" });
+    assert.equal(client.oauthUrl("google"), "https://api.example.com/api/auth/oauth/google");
+    assert.equal(client.oauthUrl("google", { redirectTo: "/a?b=1" }), "https://api.example.com/api/auth/oauth/google?redirectTo=%2Fa%3Fb%3D1");
+    client.close();
+  });
+});

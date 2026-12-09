@@ -38,6 +38,18 @@ const COPY: Record<VerificationPurpose, { subject: string; intro: string }> = {
     subject: "Confirm it's you",
     intro: "Use this code to add a password to your account.",
   },
+  "change-email": {
+    subject: "Confirm your new email",
+    intro: "Use this code to make this your account's email address.",
+  },
+  "confirm-change-email": {
+    subject: "Confirm it's you",
+    intro: "Use this code to confirm changing your account's email address.",
+  },
+  "confirm-delete-account": {
+    subject: "Confirm deleting your account",
+    intro: "Use this code to confirm permanently deleting your account. This cannot be undone.",
+  },
 };
 
 /** A plain, accessible default. Replace it with `email.templates`. */
@@ -59,6 +71,37 @@ export const defaultCodeTemplate: CodeEmailTemplate = (context) => {
       `<p style="font-size:28px;letter-spacing:6px;font-weight:bold;margin:0 0 16px">${code}</p>` +
       `<p style="margin:0;color:#555;font-size:13px">This code expires in ${minutes} minutes. ` +
       `If you did not request it, you can ignore this email.</p></div>`,
+  };
+};
+
+/** Security notices: emails that tell the user something changed. */
+export type NoticeKind = "email-changed";
+
+export interface NoticeEmailContext {
+  appName: string;
+  kind: NoticeKind;
+  to: string;
+  /** The new address, masked (for example "ru•••••@example.com"). */
+  newEmailMasked: string;
+}
+
+export type NoticeEmailTemplate = (context: NoticeEmailContext) => Omit<EmailMessage, "to">;
+
+/** Sent to the old address after an email change. */
+export const defaultNoticeTemplate: NoticeEmailTemplate = (context) => {
+  const app = escapeHtml(context.appName);
+  const masked = escapeHtml(context.newEmailMasked);
+  const line = `The email address for your ${context.appName} account was changed to ${context.newEmailMasked}.`;
+  const warn = "If you did not make this change, contact support right away.";
+
+  return {
+    subject: `Your email address was changed - ${context.appName}`,
+    text: `${line}\n\n${warn}`,
+    html:
+      `<div style="font-family:Arial,Helvetica,sans-serif;max-width:480px;margin:0 auto;padding:24px;color:#111">` +
+      `<h1 style="font-size:20px;margin:0 0 16px">${app}</h1>` +
+      `<p style="margin:0 0 16px">The email address for your ${app} account was changed to <strong>${masked}</strong>.</p>` +
+      `<p style="margin:0;color:#555;font-size:13px">${escapeHtml(warn)}</p></div>`,
   };
 };
 

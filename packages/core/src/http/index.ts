@@ -40,6 +40,13 @@ export interface HandlerOptions {
    * the server is reached directly, or pass `ipAddress` to handle().
    */
   trustProxyHeaders?: boolean;
+  oauth?: {
+    /**
+     * Where the browser goes when a provider sign-in fails, with
+     * `?error=CODE` added. A path on your site, e.g. "/login". Default "/".
+     */
+    errorRedirect?: string;
+  };
   /** Largest accepted JSON body in bytes. Default 16 KiB. */
   maxBodyBytes?: number;
   logger?: { error: (message: string, error?: unknown) => void };
@@ -113,6 +120,10 @@ interface RouteResult {
   clear?: boolean;
   /** Re-send the cookie with a fresh expiry. */
   refreshUntil?: Date;
+  /** Answer with a 302 to this location instead of JSON. */
+  redirect?: string;
+  /** More Set-Cookie values (for example the OAuth state cookie). */
+  cookies?: string[];
 }
 
 type Route = { method: "GET" | "POST"; run: (ctx: RouteContext) => Promise<RouteResult> };
@@ -181,6 +192,35 @@ export function createHandler(auth: RusAuth, options: HandlerOptions = {}) {
     if (secureHint === true) return cookies.get(`__Host-${cookieBase}`) ?? null;
 
     return cookies.get(`__Host-${cookieBase}`) ?? cookies.get(cookieBase) ?? null;
+  }
+
+  /* OAuth state cookie: HttpOnly, short-lived, SameSite=Lax so it comes
+     back on the provider's top-level redirect to the callback. */
+  const OAUTH_COOKIE = "rusauth.oauth-state";
+
+  function oauthCookie(request: Request, value: string, maxAgeSeconds: number): string {
+    const secure = isSecure(request);
+    const parts = [
+      `${secure ? `__Host-${OAUTH_COOKIE}` : OAUTH_COOKIE}=${value}`,
+      "Path=/",
+      "HttpOnly",
+      "SameSite=Lax",
+      `Max-Age=${Math.max(0, Math.floor(maxAgeSeconds))}`,
+    ];
+    if (secure) parts.push("Secure");
+    return parts.join("; ");
+  }
+
+  function readOAuthCookie(request: Request): string | null {
+    const cookies = parseCookies(request.headers.get("cookie"));
+    if (isSecure(request)) return cookies.get(`__Host-${OAUTH_COOKIE}`) ?? null;
+    return cookies.get(`__Host-${OAUTH_COOKIE}`) ?? cookies.get(OAUTH_COOKIE) ?? null;
+  }
+
+  const errorRedirectBase = options.oauth?.errorRedirect ?? "/";
+
+  function errorRedirect(code: string): string {
+    return `${errorRedirectBase}${errorRedirectBase.includes("?") ? "&" : "?"}error=${encodeURIComponent(code)}`;
   }
 
   function corsHeaders(request: Request): Record<string, string> {
@@ -386,6 +426,55 @@ export function createHandler(auth: RusAuth, options: HandlerOptions = {}) {
         result: await api.removeRole(token, { userId: body.userId, role: body.role }),
       }),
     },
+    "/account/update": {
+      method: "POST",
+      run: async ({ token, body }) => ({
+        result: await api.updateProfile(token, "name" in body ? { name: body.name } : {}),
+      }),
+    },
+    "/account/accounts": {
+      method: "GET",
+      run: async ({ token }) => ({ result: await api.listAccounts(token) }),
+    },
+    "/account/confirm-code": {
+      method: "POST",
+      run: async ({ token, body, context }) => ({
+        result: await api.requestConfirmationCode(token, { action: body.action }, context),
+      }),
+    },
+    "/account/email/change": {
+      method: "POST",
+      run: async ({ token, body, context }) => ({
+        result: await api.requestEmailChange(token, { newEmail: body.newEmail, confirm: body.confirm }, context),
+      }),
+    },
+    "/account/email/confirm": {
+      method: "POST",
+      run: async ({ token, body, context }) => ({
+        result: await api.confirmEmailChange(
+          token,
+          {
+            verificationId: body.verificationId,
+            code: body.code,
+            ...(typeof body.revokeOtherSessions === "boolean" ? { revokeOtherSessions: body.revokeOtherSessions } : {}),
+          },
+          context,
+        ),
+      }),
+    },
+    "/account/delete": {
+      method: "POST",
+      run: async ({ token, body, context }) => {
+        const result = await api.deleteAccount(token, { confirm: body.confirm }, context);
+        return { result, clear: result.ok };
+      },
+    },
+    "/admin/users/delete": {
+      method: "POST",
+      run: async ({ token, body }) => ({
+        result: await api.deleteUser(token, { userId: body.userId }),
+      }),
+    },
     "/password/add": {
       method: "POST",
       run: async ({ token, body, context }) => {
@@ -399,6 +488,50 @@ export function createHandler(auth: RusAuth, options: HandlerOptions = {}) {
       },
     },
   };
+
+  for (const provider of auth.options.oauthProviders) {
+    routes[`/oauth/${provider}`] = {
+      method: "GET",
+      run: async ({ request, url }) => {
+        const started = api.startOAuth({ provider, redirectTo: url.searchParams.get("redirectTo") ?? undefined });
+        if (!started.ok) return { result: started, redirect: errorRedirect(started.error.code) };
+
+        return {
+          result: { ok: true, data: {} },
+          redirect: started.data.url,
+          cookies: [oauthCookie(request, started.data.state, auth.options.oauthStateMaxAge)],
+        };
+      },
+    };
+
+    routes[`/oauth/${provider}/callback`] = {
+      method: "GET",
+      run: async ({ request, url, context }) => {
+        const q = url.searchParams;
+        const result = await api.finishOAuth(
+          {
+            provider,
+            code: q.get("code"),
+            state: q.get("state"),
+            sealedState: readOAuthCookie(request),
+            ...(q.has("error") ? { error: q.get("error") } : {}),
+          },
+          context,
+        );
+        // The state is single-use: always remove it.
+        const cookies = [oauthCookie(request, "", 0)];
+
+        if (!result.ok) return { result, redirect: errorRedirect(result.error.code), cookies };
+
+        return {
+          result: { ok: true, data: {} },
+          issue: result.data.session,
+          redirect: result.data.redirectTo,
+          cookies,
+        };
+      },
+    };
+  }
 
   async function readBody(request: Request): Promise<Json | "too-large" | "invalid"> {
     const declared = Number(request.headers.get("content-length") ?? "0");
@@ -507,6 +640,17 @@ export function createHandler(auth: RusAuth, options: HandlerOptions = {}) {
 
       // Cookies are only touched for browser (cookie) clients.
       let cookie: string | undefined;
+
+      if (outcome.redirect !== undefined) {
+        const headers = new Headers({ Location: outcome.redirect, "Cache-Control": "no-store" });
+        // A browser redirect always uses the cookie, never bearer mode.
+        if (outcome.issue) {
+          const seconds = (outcome.issue.session.expiresAt.getTime() - Date.now()) / 1000;
+          headers.append("Set-Cookie", serializeCookie(request, outcome.issue.token, seconds));
+        }
+        for (const value of outcome.cookies ?? []) headers.append("Set-Cookie", value);
+        return new Response(null, { status: 302, headers });
+      }
 
       if (!bearerMode) {
         if (outcome.issue) {

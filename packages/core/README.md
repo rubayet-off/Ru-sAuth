@@ -13,6 +13,9 @@ You bring the database, the email provider and the UI. RusAuth does the security
 - Forgot password, change password, add a password to an account that has none
 - List devices, sign out one device or all others
 - Roles and permissions (RBAC): customers, sellers, admins, or any roles you define
+- Sign in with Google (OAuth 2.0 + OpenID Connect, with PKCE)
+- Account settings: change name, change email, delete account; your app chooses how the
+  user confirms (password, emailed code, or nothing)
 - Works anywhere JavaScript runs on a server: Next.js, Express, Hono, Fastify, plain Node
 
 Every function takes plain input and returns a result. It never touches requests,
@@ -38,7 +41,7 @@ import { migrate } from "@rusauth/core/postgres";
 await migrate(new Pool({ connectionString: process.env.DATABASE_URL }));
 ```
 
-Or paste `migrations/0001_init.sql` into your database's SQL editor. Tables are prefixed
+Or paste the files in `migrations/` (in order) into your database's SQL editor. Tables are prefixed
 with `rusauth_` so they never clash with your own.
 
 ## Configure
@@ -221,6 +224,92 @@ Rules RusAuth enforces:
 What RusAuth does not know is *your* data: "is this product owned by this seller?" stays a
 one-line check in your app, e.g. `product.sellerId === session.user.id`.
 
+## Account settings: your app chooses the flow
+
+RusAuth does the checks; your app decides which confirmation a sensitive action needs.
+For changing email and deleting the account, `confirmWith` lists what is accepted (any one
+is enough), or `"none"`:
+
+```ts
+const auth = createAuth({
+  // ...
+  account: {
+    changeEmail: { confirmWith: ["email-code"] },          // a code to the current email
+    deleteAccount: { confirmWith: ["password", "email-code"] }, // either (this is the default)
+    // confirmWith: "none"                                  // no confirmation at all
+    beforeDelete: async (user) => { await deleteMyUploads(user.id); }, // your own clean-up
+  },
+});
+```
+
+```ts
+// Name: no confirmation needed
+await auth.api.updateProfile(token, { name: "Rubayet" });
+
+// Email, step 1: confirm the user and send a code to the NEW address
+const code = await auth.api.requestConfirmationCode(token, { action: "change-email" }); // if using email codes
+const step1 = await auth.api.requestEmailChange(token, {
+  newEmail: "new@example.com",
+  confirm: { verificationId, code },   // or { password }, or nothing with "none"
+});
+// Email, step 2: the code from the new inbox
+await auth.api.confirmEmailChange(token, { verificationId: step1.data.verification.verificationId, code });
+
+// Delete
+await auth.api.deleteAccount(token, { confirm: { password } });
+```
+
+Without the needed confirmation the answer is `CONFIRMATION_REQUIRED`, and
+`error.details.methods` says what is accepted for this user (a Google-only account has no
+password, so only `"email-code"` is listed).
+
+Some things are not flow choices, so they always happen:
+
+- **The new email must be proven** with a code sent to it. Otherwise anyone could put
+  someone else's address on their account, and that person's sign-up, password reset or
+  Google sign-in would land in the wrong account.
+- **An address that belongs to another account** gets the same answer but no code, so the
+  form cannot be used to find out who has an account.
+- After a change, other codes are cancelled, other devices are signed out
+  (`revokeOtherSessions: false` to keep them) and the old address gets a notice
+  (`notifyOldEmail: false` to turn off).
+- **The last admin cannot delete their account** (`LAST_ADMIN`); give the role to someone
+  else first. Deleting removes sessions, codes, roles and linked Google accounts.
+
+## Sign in with Google
+
+```ts
+const auth = createAuth({
+  // ...
+  oauth: {
+    google: {
+      clientId: process.env.GOOGLE_CLIENT_ID!,
+      clientSecret: process.env.GOOGLE_CLIENT_SECRET!,
+      redirectURI: "https://myapp.com/api/auth/oauth/google/callback",
+    },
+  },
+});
+const authHandler = createHandler(auth, { oauth: { errorRedirect: "/login" } });
+```
+
+In Google Cloud Console, add the same `redirectURI` as an authorized redirect URI. Then a
+plain link starts it: `<a href="/api/auth/oauth/google?redirectTo=/dashboard">`, or
+`client.signInWithOAuth("google", { redirectTo: "/dashboard" })`. On failure the browser
+goes to `/login?error=OAUTH_CANCELLED` (or another code).
+
+What happens:
+
+- **State + PKCE + nonce:** the state and PKCE verifier are kept encrypted in a short-lived
+  HttpOnly cookie (10 minutes, used once). A forged or replayed callback fails.
+- **Google's ID token is checked:** issuer, audience, expiry and nonce.
+- **New person:** an account is created with the email marked verified, no password, the
+  default role, and their Google name and photo.
+- **Same email already has a verified account:** Google is linked to it, only because
+  Google says the email is verified (`linkByEmail: false` to refuse instead).
+- **Same email has an unverified sign-up:** that sign-up is replaced, so whoever chose its
+  password cannot get in (pre-hijacking).
+- `redirectTo` must be a path on your own site; anything else becomes `/`.
+
 ## All functions
 
 | Function | What it does |
@@ -244,7 +333,15 @@ one-line check in your app, e.g. `product.sellerId === session.user.id`.
 | `listUsers(token, { role?, search?, limit?, cursor?, includeUnverified? })` | Needs `users:read`; newest first, paged |
 | `getUser(token, { userId })` | Needs `users:read` |
 | `assignRole(token, { userId, role })` / `removeRole(...)` | Needs `roles:assign` (see the rules above) |
-| `auth.admin.*` | Same operations for trusted scripts, without a session |
+| `deleteUser(token, { userId })` | Needs `users:delete`; only users whose permissions you have |
+| `updateProfile(token, { name })` | Changes the name |
+| `listAccounts(token)` | Linked providers (Google) and whether a password is set |
+| `requestConfirmationCode(token, { action })` | Emails a code for `"change-email"` or `"delete-account"` |
+| `requestEmailChange(token, { newEmail, confirm? })` | Step 1: code to the new address |
+| `confirmEmailChange(token, { verificationId, code })` | Step 2: changes the email |
+| `deleteAccount(token, { confirm? })` | Deletes the account permanently |
+| `startOAuth({ provider, redirectTo? })` / `finishOAuth(...)` | Google sign-in, if you build the routes yourself |
+| `auth.admin.*` | Trusted scripts, no session: roles, users, `deleteUser`, `updateUser` |
 | `cleanup()` | Deletes expired data and stale sign-ups; run on a schedule |
 
 ## Error codes
@@ -252,7 +349,8 @@ one-line check in your app, e.g. `product.sellerId === session.user.id`.
 `INVALID_INPUT`, `INVALID_EMAIL`, `WEAK_PASSWORD`, `INVALID_CREDENTIALS`, `UNAUTHORIZED`,
 `INVALID_CODE`, `TOO_MANY_ATTEMPTS`, `RATE_LIMITED` (with `retryAfter` seconds),
 `EMAIL_IN_USE`, `EMAIL_NOT_VERIFIED`, `PASSWORD_NOT_SET`, `PASSWORD_ALREADY_SET`,
-`SESSION_NOT_FOUND`, `PERMISSION_DENIED`, `USER_NOT_FOUND`, `INVALID_ROLE`, `LAST_ADMIN`.
+`SESSION_NOT_FOUND`, `PERMISSION_DENIED`, `USER_NOT_FOUND`, `INVALID_ROLE`, `LAST_ADMIN`,
+`CONFIRMATION_REQUIRED`, `OAUTH_FAILED`, `OAUTH_CANCELLED`, `OAUTH_EMAIL_NOT_VERIFIED`.
 
 ## Security design
 
@@ -272,7 +370,9 @@ one-line check in your app, e.g. `product.sellerId === session.user.id`.
 - **Account pre-hijacking:** re-registering an unverified email replaces it with a new user
   id, so nobody can trick an owner into verifying an account whose password they chose.
 - **Rate limits:** per email, per IP and per user, stored as HMACs (no raw emails or IPs).
-- **Sensitive changes:** password change, reset and add sign out other devices.
+- **Sensitive changes:** password change, reset and add, and email change sign out other
+  devices. Confirmation codes are bound to their action: a code sent for "change email"
+  cannot delete the account.
 
 ## Configuration reference
 
@@ -280,12 +380,18 @@ one-line check in your app, e.g. `product.sellerId === session.user.id`.
 createAuth({
   secret,                      // string | string[]
   database,                    // postgresAdapter(pool) or your own DatabaseAdapter
-  email: { adapter, appName, templates? },
+  email: { adapter, appName, templates?, notices? },
   password: { hasher?, policy?: { minLength: 12, maxLength: 128, validate? }, legacyVerify? },
   session: { expiresIn: 864000, updateAge: 86400 },       // seconds
   verification: { codeLength: 6, expiresIn: 600, maxAttempts: 5, resendCooldown: 60 },
   rateLimit: { signInPerEmail: { max: 10, windowSeconds: 900 }, ... },
   signUp: { autoSignInAfterVerification: true, unverifiedUserTtlMinutes: 60 },
+  account: {
+    changeEmail: { confirmWith: ["password", "email-code"], notifyOldEmail: true, revokeOtherSessions: true },
+    deleteAccount: { confirmWith: ["password", "email-code"] },
+    beforeDelete: async (user) => {},
+  },
+  oauth: { google: { clientId, clientSecret, redirectURI, prompt? }, linkByEmail: true },
   backgroundTask: (task) => waitUntil(task),
   logger: { error: (message, error) => {} },
 });

@@ -48,6 +48,11 @@ export interface ClientError {
   details?: Record<string, unknown>;
 }
 
+/** Proves it is really the user before a sensitive action (the server decides which kinds it accepts). */
+export type Confirmation = { password: string } | { verificationId: string; code: string };
+
+export type SensitiveAction = "change-email" | "delete-account";
+
 export type ClientResult<T> = { ok: true; data: T } | { ok: false; error: ClientError };
 
 /** Where a bearer-mode client keeps its token (e.g. SecureStore on mobile). */
@@ -256,7 +261,61 @@ export function createAuthClient(options: ClientOptions = {}) {
     addPassword: (input: { verificationId: string; code: string; newPassword: string }) =>
       request<{ revokedSessions: number }>("POST", "/password/add", input),
 
-    /** Needs the matching permissions on the server ("users:read", "roles:assign"). */
+    /* --------------------------- account --------------------------- */
+
+    /** Changes profile fields. A field left out is not changed. */
+    updateProfile: (input: { name?: string | null }) =>
+      request<{ user: ClientUser }>("POST", "/account/update", input),
+
+    /** Linked sign-in providers (e.g. Google) and whether a password is set. */
+    listAccounts: () =>
+      request<{ accounts: { provider: string; email: string | null; createdAt: string }[]; hasPassword: boolean }>(
+        "GET",
+        "/account/accounts",
+      ),
+
+    /**
+     * Emails a code to the current address, to confirm "change-email" or
+     * "delete-account". Pass it later as `confirm: { verificationId, code }`.
+     */
+    requestConfirmationCode: (input: { action: SensitiveAction }) =>
+      request<{ verification: Challenge; emailSent: boolean }>("POST", "/account/confirm-code", input),
+
+    /**
+     * Step 1 of changing email: sends a code to the new address. If the server
+     * needs confirmation, the error is CONFIRMATION_REQUIRED and
+     * `error.details.methods` lists what it accepts.
+     */
+    requestEmailChange: (input: { newEmail: string; confirm?: Confirmation }) =>
+      request<{ verification: Challenge; emailSent: boolean }>("POST", "/account/email/change", input),
+
+    /** Step 2: the code sent to the new address. */
+    confirmEmailChange: (input: { verificationId: string; code: string; revokeOtherSessions?: boolean }) =>
+      request<{ user: ClientUser; revokedSessions: number }>("POST", "/account/email/confirm", input),
+
+    /** Permanently deletes the signed-in account and signs out. */
+    deleteAccount: async (input: { confirm?: Confirmation } = {}) =>
+      afterSignOut(await request<{ deleted: true }>("POST", "/account/delete", input)),
+
+    /* ---------------------------- OAuth ----------------------------- */
+
+    /**
+     * The link that starts "Sign in with Google". Use it as an <a href>, or
+     * call signInWithOAuth() to go there. After sign-in the browser returns
+     * to `redirectTo` (a path on your site). Browser (cookie) mode only.
+     */
+    oauthUrl: (provider: "google", input: { redirectTo?: string } = {}) =>
+      `${baseURL}/oauth/${provider}${input.redirectTo ? `?redirectTo=${encodeURIComponent(input.redirectTo)}` : ""}`,
+
+    /** Sends the browser to the provider. */
+    signInWithOAuth(provider: "google", input: { redirectTo?: string } = {}) {
+      if (typeof location === "undefined") throw new Error("[rusauth] signInWithOAuth needs a browser.");
+      location.assign(
+        `${baseURL}/oauth/${provider}${input.redirectTo ? `?redirectTo=${encodeURIComponent(input.redirectTo)}` : ""}`,
+      );
+    },
+
+    /** Needs the matching permissions on the server ("users:read", "roles:assign", "users:delete"). */
     admin: {
       listUsers: (query: { role?: string; search?: string; includeUnverified?: boolean; limit?: number; cursor?: string } = {}) => {
         const params = new URLSearchParams();
@@ -272,6 +331,7 @@ export function createAuthClient(options: ClientOptions = {}) {
         request<{ user: ClientUser }>("POST", "/admin/roles/assign", input),
       removeRole: (input: { userId: string; role: string }) =>
         request<{ user: ClientUser }>("POST", "/admin/roles/remove", input),
+      deleteUser: (input: { userId: string }) => request<{ deleted: true }>("POST", "/admin/users/delete", input),
     },
 
     /**

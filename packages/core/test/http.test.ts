@@ -352,3 +352,56 @@ describe("http handler: roles", () => {
     assert.match(result.setCookie!, /Max-Age=0/);
   });
 });
+
+describe("http handler: account routes", () => {
+  test("rename, email change and delete over HTTP", async () => {
+    const h = await httpSetup();
+    await h.signUpAndVerify("acct@example.com");
+
+    const renamed = await h.call("POST", "/account/update", { name: "New Name" });
+    assert.equal(renamed.json.data.user.name, "New Name");
+    const untouched = await h.call("POST", "/account/update", {});
+    assert.equal(untouched.json.data.user.name, "New Name", "a missing field is not cleared");
+
+    const needs = await h.call("POST", "/account/email/change", { newEmail: "acct2@example.com" });
+    assert.equal(needs.response.status, 403);
+    assert.equal(needs.json.error.code, "CONFIRMATION_REQUIRED");
+
+    const code = await h.call("POST", "/account/confirm-code", { action: "change-email" });
+    assert.equal(code.response.status, 200);
+    const requested = await h.call("POST", "/account/email/change", {
+      newEmail: "acct2@example.com",
+      confirm: { verificationId: code.json.data.verification.verificationId, code: h.lastCode() },
+    });
+    assert.equal(requested.response.status, 200);
+
+    const changed = await h.call("POST", "/account/email/confirm", {
+      verificationId: requested.json.data.verification.verificationId,
+      code: h.lastCode(),
+    });
+    assert.equal(changed.json.data.user.email, "acct2@example.com");
+
+    const accounts = await h.call("GET", "/account/accounts");
+    assert.deepEqual(accounts.json.data, { accounts: [], hasPassword: true });
+
+    const deleted = await h.call("POST", "/account/delete", { confirm: { password: PASSWORD } });
+    assert.equal(deleted.response.status, 200);
+    assert.match(deleted.setCookie!, /Max-Age=0/);
+    assert.equal((await h.call("GET", "/session")).response.status, 401);
+  });
+
+  test("admin delete route needs users:delete", async () => {
+    const h = await httpSetup();
+    const victim = await h.signedUpUser("victim@example.com");
+    await h.signUpAndVerify("plain@example.com");
+
+    const denied = await h.call("POST", "/admin/users/delete", { userId: victim.user.id });
+    assert.equal(denied.response.status, 403);
+
+    const me = await h.call("GET", "/session");
+    await h.auth.admin.assignRole(me.json.data.user.id, "admin");
+    const done = await h.call("POST", "/admin/users/delete", { userId: victim.user.id });
+    assert.equal(done.response.status, 200);
+    assert.deepEqual(done.json.data, { deleted: true });
+  });
+});

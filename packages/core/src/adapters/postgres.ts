@@ -1,6 +1,7 @@
 import {
   UniqueViolationError,
   type DatabaseAdapter,
+  type OAuthAccountRecord,
   type SessionRecord,
   type UserPatch,
   type UserRecord,
@@ -99,6 +100,25 @@ CREATE TABLE rusauth_user_roles (
 );
 CREATE INDEX rusauth_user_roles_role_idx ON rusauth_user_roles (role);
 CREATE INDEX rusauth_users_created_at_idx ON rusauth_users (created_at DESC, id DESC);
+`,
+  },
+  {
+    version: 3,
+    name: "accounts",
+    sql: `
+ALTER TABLE rusauth_verifications DROP CONSTRAINT IF EXISTS rusauth_verifications_purpose_check;
+ALTER TABLE rusauth_verifications ADD CONSTRAINT rusauth_verifications_purpose_check
+  CHECK (purpose ~ '^[a-z][a-z-]{0,39}$');
+
+CREATE TABLE rusauth_accounts (
+  provider            text NOT NULL CHECK (provider ~ '^[a-z][a-z0-9-]{0,31}$'),
+  provider_account_id text NOT NULL CHECK (length(provider_account_id) BETWEEN 1 AND 255),
+  user_id             text NOT NULL REFERENCES rusauth_users (id) ON DELETE CASCADE,
+  email               text,
+  created_at          timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (provider, provider_account_id)
+);
+CREATE INDEX rusauth_accounts_user_id_idx ON rusauth_accounts (user_id);
 `,
   },
 ];
@@ -234,6 +254,16 @@ function verificationFrom(row: Row): VerificationRecord {
     attempts: Number(row.attempts),
     createdAt: toDate(row.created_at),
     expiresAt: toDate(row.expires_at),
+  };
+}
+
+function accountFrom(row: Row): OAuthAccountRecord {
+  return {
+    provider: String(row.provider),
+    providerAccountId: String(row.provider_account_id),
+    userId: String(row.user_id),
+    email: toStr(row.email),
+    createdAt: toDate(row.created_at),
   };
 }
 
@@ -477,6 +507,35 @@ export function postgresAdapter(pool: PoolLike, options: PostgresAdapterOptions 
           ],
         );
         return rows.map(userFrom);
+      },
+
+      async findOAuthAccount(provider, providerAccountId) {
+        const { rows } = await q(
+          "SELECT * FROM rusauth_accounts WHERE provider = $1 AND provider_account_id = $2",
+          [provider, providerAccountId],
+        );
+        return rows[0] ? accountFrom(rows[0]) : null;
+      },
+
+      async createOAuthAccount(a) {
+        try {
+          await q(
+            `INSERT INTO rusauth_accounts (provider, provider_account_id, user_id, email, created_at)
+             VALUES ($1, $2, $3, $4, $5)`,
+            [a.provider, a.providerAccountId, a.userId, a.email, a.createdAt],
+          );
+        } catch (error) {
+          if (isUniqueViolation(error)) throw new UniqueViolationError("oauth account");
+          throw error;
+        }
+      },
+
+      async listUserOAuthAccounts(userId) {
+        const { rows } = await q(
+          "SELECT * FROM rusauth_accounts WHERE user_id = $1 ORDER BY created_at",
+          [userId],
+        );
+        return rows.map(accountFrom);
       },
 
       async hitRateLimit(key, windowMs) {

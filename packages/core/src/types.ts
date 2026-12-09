@@ -45,7 +45,23 @@ export type Session = Omit<SessionRecord, "tokenHash">;
 export type VerificationPurpose =
   | "email-verification"
   | "password-reset"
-  | "add-password";
+  | "add-password"
+  /** Sent to the NEW address when changing email. */
+  | "change-email"
+  /** Sent to the current address to confirm a sensitive action. */
+  | "confirm-change-email"
+  | "confirm-delete-account";
+
+/** A sign-in method from an outside provider (for example Google) linked to a user. */
+export interface OAuthAccountRecord {
+  provider: string;
+  /** The provider's stable user id (Google: `sub`). */
+  providerAccountId: string;
+  userId: string;
+  /** Email the provider reported when the account was linked. */
+  email: string | null;
+  createdAt: Date;
+}
 
 export interface VerificationRecord {
   id: string;
@@ -102,6 +118,8 @@ export interface RateLimitHit {
  * - consumeVerificationAttempt increments and returns in one atomic step,
  *   and only while attempts < maxAttempts.
  * - deleteVerification returns true for exactly one concurrent caller.
+ * - deleteUser also removes the user's sessions, codes, roles and linked
+ *   OAuth accounts.
  */
 export interface DatabaseAdapter {
   transaction<T>(fn: (db: DatabaseAdapter) => Promise<T>): Promise<T>;
@@ -158,6 +176,11 @@ export interface DatabaseAdapter {
   ): Promise<"removed" | "not-found" | "last-holder">;
   /** Newest first, ordered by (createdAt, id) descending. */
   listUsers(query: ListUsersQuery): Promise<UserRecord[]>;
+
+  findOAuthAccount(provider: string, providerAccountId: string): Promise<OAuthAccountRecord | null>;
+  /** Fails with a UniqueViolation when this provider account is already linked. */
+  createOAuthAccount(record: OAuthAccountRecord): Promise<void>;
+  listUserOAuthAccounts(userId: string): Promise<OAuthAccountRecord[]>;
 
   /** Fixed-window counter: counts this hit and returns the window state. */
   hitRateLimit(key: string, windowMs: number): Promise<RateLimitHit>;

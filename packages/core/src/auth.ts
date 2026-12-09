@@ -1,5 +1,12 @@
 import { createKeyRing, randomId } from "./crypto.ts";
-import { defaultCodeTemplate, type CodeEmailTemplate } from "./email/index.ts";
+import {
+  defaultCodeTemplate,
+  defaultNoticeTemplate,
+  type CodeEmailTemplate,
+  type NoticeEmailTemplate,
+  type NoticeKind,
+} from "./email/index.ts";
+import { createOAuthEngine, type OAuthConfig, type OAuthProfile } from "./oauth.ts";
 import { fail, ok, RusAuthConfigError, type Result } from "./errors.ts";
 import {
   argon2idHasher,
@@ -31,7 +38,7 @@ import {
   type UserRecord,
   type VerificationPurpose,
 } from "./types.ts";
-import { isValidEmail, normalizeEmail, normalizeName } from "./validation.ts";
+import { isValidEmail, maskEmail, normalizeEmail, normalizeName } from "./validation.ts";
 import {
   BUILT_IN_PERMISSIONS,
   canManageRole,
@@ -50,6 +57,71 @@ import {
 /* Configuration                                                       */
 /* ------------------------------------------------------------------ */
 
+/** How a signed-in user proves it is really them before a sensitive action. */
+export type ConfirmMethod = "password" | "email-code";
+
+/** Actions that can require confirmation. */
+export type SensitiveAction = "change-email" | "delete-account";
+
+/**
+ * What the user gives to confirm: their password, or a code from
+ * `requestConfirmationCode` (sent to their current email).
+ */
+export type Confirmation = { password: string } | { verificationId: string; code: string };
+
+/**
+ * Your app decides the flow. `confirmWith` lists the accepted ways to
+ * confirm (any one is enough), or "none" to skip confirmation.
+ * Default for both actions: ["password", "email-code"].
+ */
+export interface AccountConfig {
+  changeEmail?: {
+    confirmWith?: ConfirmMethod[] | "none";
+    /** Email the old address after a change. Default true. */
+    notifyOldEmail?: boolean;
+    /** Sign out other devices after a change (callers can override). Default true. */
+    revokeOtherSessions?: boolean;
+  };
+  deleteAccount?: {
+    confirmWith?: ConfirmMethod[] | "none";
+  };
+  /**
+   * Runs before any user is deleted (by themselves or by an admin), for
+   * your own clean-up such as deleting their uploaded photo. If it throws,
+   * the user is not deleted and INTERNAL_ERROR is returned.
+   */
+  beforeDelete?: (user: User) => Promise<void> | void;
+}
+
+const CONFIRM_METHODS: readonly ConfirmMethod[] = ["password", "email-code"];
+const CONFIRM_PURPOSE: Record<SensitiveAction, VerificationPurpose> = {
+  "change-email": "confirm-change-email",
+  "delete-account": "confirm-delete-account",
+};
+
+function readConfirmWith(value: unknown, path: string): ConfirmMethod[] | "none" {
+  if (value === undefined) return [...CONFIRM_METHODS];
+  if (value === "none") return "none";
+  if (
+    !Array.isArray(value) ||
+    value.length === 0 ||
+    value.some((m) => !(CONFIRM_METHODS as readonly unknown[]).includes(m))
+  ) {
+    throw new RusAuthConfigError(
+      `${path} must be "none" or a non-empty array of "password" and/or "email-code".`,
+    );
+  }
+  return [...new Set(value as ConfirmMethod[])];
+}
+
+/** Thrown inside a transaction to roll it back and return this result. */
+class Abort {
+  readonly result: Result<never>;
+  constructor(result: Result<never>) {
+    this.result = result;
+  }
+}
+
 export interface RusAuthConfig {
   /** Random secret, at least 32 characters. An array (newest first) allows rotation. */
   secret: string | string[];
@@ -59,6 +131,8 @@ export interface RusAuthConfig {
     /** Shown in emails. */
     appName: string;
     templates?: Partial<Record<VerificationPurpose, CodeEmailTemplate>>;
+    /** Security notices, such as "your email was changed". */
+    notices?: Partial<Record<NoticeKind, NoticeEmailTemplate>>;
   };
   password?: {
     /** Default: Argon2id (needs @node-rs/argon2). */
@@ -71,6 +145,10 @@ export interface RusAuthConfig {
     legacyVerify?: (hash: string, password: string) => Promise<boolean>;
   };
   session?: Partial<SessionOptions>;
+  /** Sign in with Google (and later more providers). */
+  oauth?: OAuthConfig;
+  /** Email change, account deletion and their confirmation rules. */
+  account?: AccountConfig;
   /**
    * Role name → permissions. Default `{ user: [], admin: ["*"] }`.
    * Give your admin role "*" or the built-in "users:read" and "roles:assign".
@@ -195,6 +273,17 @@ export function createAuth(config: RusAuthConfig) {
     return { ...user, roles, hasPassword: passwordHash !== null, permissions: roleModel.permissionsOf(roles) };
   }
 
+  const oauth = createOAuthEngine({ config: config.oauth, keys, now, logError });
+  const linkByEmail = config.oauth?.linkByEmail ?? true;
+
+  const confirmWith: Record<SensitiveAction, ConfirmMethod[] | "none"> = {
+    "change-email": readConfirmWith(config.account?.changeEmail?.confirmWith, "account.changeEmail.confirmWith"),
+    "delete-account": readConfirmWith(config.account?.deleteAccount?.confirmWith, "account.deleteAccount.confirmWith"),
+  };
+  const notifyOldEmail = config.account?.changeEmail?.notifyOldEmail ?? true;
+  const revokeOnEmailChange = config.account?.changeEmail?.revokeOtherSessions ?? true;
+  const noticeTemplates = config.email.notices ?? {};
+
   const autoSignIn = config.signUp?.autoSignInAfterVerification ?? true;
   const unverifiedTtlMinutes = config.signUp?.unverifiedUserTtlMinutes ?? 60;
 
@@ -313,6 +402,181 @@ export function createAuth(config: RusAuthConfig) {
 
     const updated = await db.findUserById(target.id);
     return updated ? ok({ user: toUser(updated) }) : fail("USER_NOT_FOUND");
+  }
+
+  function isSensitiveAction(value: unknown): value is SensitiveAction {
+    return value === "change-email" || value === "delete-account";
+  }
+
+  /**
+   * Checks the confirmation the app's flow asks for. Returns null when the
+   * user is confirmed, or the failure to return.
+   */
+  async function confirmIdentity(
+    user: UserRecord,
+    action: SensitiveAction,
+    confirm: unknown,
+    context: RequestContext,
+  ): Promise<Result<never> | null> {
+    const methods = confirmWith[action];
+    if (methods === "none") return null;
+
+    const proof = confirm && typeof confirm === "object" ? (confirm as Record<string, unknown>) : {};
+
+    if (proof.password !== undefined && methods.includes("password")) {
+      if (!user.passwordHash) return fail("PASSWORD_NOT_SET");
+
+      const blocked = await limited([["passwordCheckPerUser", user.id]]);
+      if (blocked) return blocked;
+
+      const password = typeof proof.password === "string" ? proof.password : "";
+      const check = await passwords.verify(user.passwordHash, password);
+      return check.valid ? null : fail("INVALID_CREDENTIALS");
+    }
+
+    if (proof.verificationId !== undefined && methods.includes("email-code")) {
+      const blocked = await limited([["verifyCodePerIp", context.ipAddress]]);
+      if (blocked) return blocked;
+
+      const checked = await codes.check(db, {
+        verificationId: proof.verificationId,
+        code: proof.code,
+        purpose: CONFIRM_PURPOSE[action],
+        userId: user.id,
+        consume: true,
+      });
+      if (!checked.ok) return checked;
+
+      // The code was sent to an address the account no longer has.
+      return checked.data.email === user.email ? null : fail("INVALID_CODE");
+    }
+
+    return fail("CONFIRMATION_REQUIRED", {
+      details: { methods: methods.filter((m) => m !== "password" || user.passwordHash !== null) },
+    });
+  }
+
+  /** Sends a security notice. Never fails the caller: errors are logged. */
+  function sendNotice(kind: NoticeKind, to: string, newEmail: string): Promise<void> {
+    const template = noticeTemplates[kind] ?? defaultNoticeTemplate;
+    const content = template({ appName: config.email.appName, kind, to, newEmailMasked: maskEmail(newEmail) });
+
+    const sending = config.email.adapter.send({ to, ...content }).catch((error: unknown) => {
+      logError("Sending a notice email failed", error);
+    });
+
+    if (config.backgroundTask) {
+      config.backgroundTask(sending);
+      return Promise.resolve();
+    }
+    return sending;
+  }
+
+  /**
+   * Deletes a user and everything linked to it (sessions, codes, roles,
+   * OAuth accounts). With `keepLastAdmin`, the last holder of a role that
+   * manages roles is never deleted, even when two deletions race.
+   */
+  async function deleteUserRecord(
+    record: UserRecord,
+    options: { keepLastAdmin: boolean },
+  ): Promise<Result<{ deleted: true }>> {
+    const guarded = options.keepLastAdmin
+      ? roleModel.activeRoles(record.roles).filter((role) => roleModel.protectedRoles.has(role))
+      : [];
+
+    // Cheap check first, so beforeDelete does not run for a deletion that
+    // is going to be refused. The locked check below is the real guard.
+    for (const role of guarded) {
+      const holders = await db.listUsers({ role, includeUnverified: true, limit: 2 });
+      if (holders.length < 2) return fail("LAST_ADMIN");
+    }
+
+    if (config.account?.beforeDelete) {
+      try {
+        await config.account.beforeDelete(toUser(record));
+      } catch (error) {
+        logError("beforeDelete failed; the user was not deleted", error);
+        return fail("INTERNAL_ERROR");
+      }
+    }
+
+    try {
+      await db.transaction(async (tx) => {
+        for (const role of guarded) {
+          const outcome = await tx.removeUserRole(record.id, role, { keepAtLeastOne: true });
+          if (outcome === "last-holder") throw new Abort(fail("LAST_ADMIN"));
+        }
+        await tx.deleteUser(record.id);
+      });
+    } catch (error) {
+      if (error instanceof Abort) return error.result;
+      throw error;
+    }
+
+    return ok({ deleted: true });
+  }
+
+  /**
+   * Finds or creates the user for a verified OAuth profile. Runs in one
+   * transaction; on a race with a parallel first sign-in it is retried once.
+   */
+  async function resolveOAuthUser(profile: OAuthProfile): Promise<Result<{ user: UserRecord; isNewUser: boolean }>> {
+    const attempt = () =>
+      db.transaction(async (tx): Promise<Result<{ user: UserRecord; isNewUser: boolean }>> => {
+        const linked = await tx.findOAuthAccount(profile.provider, profile.providerAccountId);
+
+        if (linked) {
+          const user = await tx.findUserById(linked.userId);
+          return user ? ok({ user, isNewUser: false }) : fail("OAUTH_FAILED");
+        }
+
+        // Without the provider's word that the email is theirs, the email
+        // could belong to someone else: never use it.
+        if (!profile.emailVerified) return fail("OAUTH_EMAIL_NOT_VERIFIED");
+
+        const link = (userId: string) =>
+          tx.createOAuthAccount({
+            provider: profile.provider,
+            providerAccountId: profile.providerAccountId,
+            userId,
+            email: profile.email,
+            createdAt: now(),
+          });
+
+        const existing = await tx.findUserByEmail(profile.email);
+
+        if (existing?.emailVerified) {
+          if (!linkByEmail) return fail("EMAIL_IN_USE");
+          await link(existing.id);
+          return ok({ user: existing, isNewUser: false });
+        }
+
+        // An unverified sign-up with this email was never proven; the
+        // provider just proved the inbox. Replace it so whoever chose that
+        // password cannot get into this person's account (pre-hijacking).
+        if (existing) await tx.deleteUser(existing.id);
+
+        const created = await tx.createUser({
+          id: randomId(),
+          email: profile.email,
+          emailVerified: true,
+          name: profile.name,
+          passwordHash: null,
+        });
+        for (const role of roleModel.defaultRoles) await tx.addUserRole(created.id, role, null);
+        await link(created.id);
+
+        const withImage = profile.image ? await tx.updateUser(created.id, { image: profile.image }) : null;
+        return ok({ user: { ...(withImage ?? created), roles: [...roleModel.defaultRoles] }, isNewUser: true });
+      });
+
+    try {
+      return await attempt();
+    } catch (error) {
+      if (!(error instanceof UniqueViolationError)) throw error;
+      return attempt();
+    }
   }
 
   const api = {
@@ -787,6 +1051,221 @@ export function createAuth(config: RusAuthConfig) {
       });
     },
 
+    /* ---------------------------- Account ---------------------------- */
+
+    /** Updates profile fields. Only fields that are present change. */
+    async updateProfile(token: unknown, input: { name?: unknown }): Promise<Result<{ user: User }>> {
+      const resolved = await requireSession(token);
+      if (!resolved) return fail("UNAUTHORIZED");
+
+      if (!("name" in input)) return ok({ user: toUser(resolved.user) });
+
+      const name = normalizeName(input.name);
+      if (name === undefined) return fail("INVALID_INPUT", { details: { field: "name" } });
+
+      const updated = await db.updateUser(resolved.user.id, { name });
+      return updated ? ok({ user: toUser(updated) }) : fail("UNAUTHORIZED");
+    },
+
+    /** Linked sign-in providers, for an account settings page. */
+    async listAccounts(token: unknown): Promise<Result<{ accounts: { provider: string; email: string | null; createdAt: Date }[]; hasPassword: boolean }>> {
+      const resolved = await requireSession(token);
+      if (!resolved) return fail("UNAUTHORIZED");
+
+      const accounts = await db.listUserOAuthAccounts(resolved.user.id);
+      return ok({
+        accounts: accounts.map((a) => ({ provider: a.provider, email: a.email, createdAt: a.createdAt })),
+        hasPassword: resolved.user.passwordHash !== null,
+      });
+    },
+
+    /**
+     * Emails a code to the user's current address, to confirm a sensitive
+     * action ("change-email" or "delete-account"). Only when your config
+     * accepts "email-code" for that action.
+     */
+    async requestConfirmationCode(
+      token: unknown,
+      input: { action: unknown },
+      context: RequestContext = {},
+    ): Promise<Result<{ verification: CodeChallenge; emailSent: boolean }>> {
+      const resolved = await requireSession(token);
+      if (!resolved) return fail("UNAUTHORIZED");
+
+      if (!isSensitiveAction(input.action)) return fail("INVALID_INPUT", { details: { field: "action" } });
+
+      const methods = confirmWith[input.action];
+      if (methods === "none" || !methods.includes("email-code")) {
+        return fail("INVALID_INPUT", { message: "Email-code confirmation is not enabled for this action." });
+      }
+
+      const user = resolved.user;
+      const blocked = await limited([
+        ["sendCodePerEmail", user.email],
+        ["sendCodePerIp", context.ipAddress],
+      ]);
+      if (blocked) return blocked;
+
+      const issued = await codes.issue(db, { userId: user.id, email: user.email, purpose: CONFIRM_PURPOSE[input.action] });
+      return ok({ verification: issued.challenge, emailSent: issued.sent || issued.reused });
+    },
+
+    /**
+     * Step 1 of changing email: confirms the user (as your config requires)
+     * and emails a code to the new address. The email only changes in step 2,
+     * after the new address is proven. If the address belongs to another
+     * account, the answer looks the same but no code is sent, so this cannot
+     * be used to discover who has an account.
+     */
+    async requestEmailChange(
+      token: unknown,
+      input: { newEmail: unknown; confirm?: unknown },
+      context: RequestContext = {},
+    ): Promise<Result<{ verification: CodeChallenge; emailSent: boolean }>> {
+      const resolved = await requireSession(token);
+      if (!resolved) return fail("UNAUTHORIZED");
+
+      const user = resolved.user;
+      const newEmail = normalizeEmail(input.newEmail);
+      if (!isValidEmail(newEmail)) return fail("INVALID_EMAIL");
+      if (newEmail === user.email) return fail("INVALID_INPUT", { details: { field: "newEmail", reason: "unchanged" } });
+
+      const blocked = await limited([
+        ["sendCodePerEmail", newEmail],
+        ["sendCodePerIp", context.ipAddress],
+      ]);
+      if (blocked) return blocked;
+
+      const denied = await confirmIdentity(user, "change-email", input.confirm, context);
+      if (denied) return denied;
+
+      const holder = await db.findUserByEmail(newEmail);
+      if (holder && holder.id !== user.id && holder.emailVerified) {
+        return ok({ verification: codes.decoy(), emailSent: true });
+      }
+
+      const issued = await codes.issue(db, { userId: user.id, email: newEmail, purpose: "change-email" });
+      return ok({ verification: issued.challenge, emailSent: issued.sent || issued.reused });
+    },
+
+    /**
+     * Step 2: the code from the new address. Changes the email, marks it
+     * verified, cancels other pending codes, signs out other devices (unless
+     * turned off) and notifies the old address.
+     */
+    async confirmEmailChange(
+      token: unknown,
+      input: { verificationId: unknown; code: unknown; revokeOtherSessions?: unknown },
+      context: RequestContext = {},
+    ): Promise<Result<{ user: User; revokedSessions: number }>> {
+      const resolved = await requireSession(token);
+      if (!resolved) return fail("UNAUTHORIZED");
+
+      const blocked = await limited([["verifyCodePerIp", context.ipAddress]]);
+      if (blocked) return blocked;
+
+      const checked = await codes.check(db, {
+        verificationId: input.verificationId,
+        code: input.code,
+        purpose: "change-email",
+        userId: resolved.user.id,
+        consume: true,
+      });
+      if (!checked.ok) return checked;
+
+      const newEmail = checked.data.email;
+      const revoke = typeof input.revokeOtherSessions === "boolean" ? input.revokeOtherSessions : revokeOnEmailChange;
+      let oldEmail = resolved.user.email;
+
+      let outcome: Result<{ user: User; revokedSessions: number }>;
+
+      try {
+        outcome = await db.transaction(async (tx) => {
+          const current = await tx.findUserById(resolved.user.id);
+          if (!current) return fail("UNAUTHORIZED");
+          oldEmail = current.email;
+
+          const holder = await tx.findUserByEmail(newEmail);
+          if (holder && holder.id !== current.id) {
+            if (holder.emailVerified) return fail("EMAIL_IN_USE");
+            // An unverified sign-up; this user just proved the inbox.
+            await tx.deleteUser(holder.id);
+          }
+
+          const updated = await tx.updateUser(current.id, { email: newEmail, emailVerified: true });
+          await tx.deleteUserVerifications(current.id);
+
+          const revokedSessions = revoke ? await tx.deleteUserSessions(current.id, resolved.record.id) : 0;
+
+          return ok({ user: toUser(updated ?? current), revokedSessions });
+        });
+      } catch (error) {
+        if (error instanceof UniqueViolationError) return fail("EMAIL_IN_USE");
+        throw error;
+      }
+
+      if (outcome.ok && notifyOldEmail && oldEmail !== newEmail) {
+        await sendNotice("email-changed", oldEmail, newEmail);
+      }
+
+      return outcome;
+    },
+
+    /**
+     * Permanently deletes the signed-in user's account and everything linked
+     * to it. Confirmation follows your config. The last admin cannot delete
+     * themselves (LAST_ADMIN): give the role to someone else first.
+     */
+    async deleteAccount(
+      token: unknown,
+      input: { confirm?: unknown } = {},
+      context: RequestContext = {},
+    ): Promise<Result<{ deleted: true }>> {
+      const resolved = await requireSession(token);
+      if (!resolved) return fail("UNAUTHORIZED");
+
+      const denied = await confirmIdentity(resolved.user, "delete-account", input.confirm, context);
+      if (denied) return denied;
+
+      return deleteUserRecord(resolved.user, { keepLastAdmin: true });
+    },
+
+    /* ----------------------------- OAuth ----------------------------- */
+
+    /**
+     * Starts "Sign in with Google". Redirect the browser to `url`, and keep
+     * `state` in an HttpOnly cookie for the callback. The HTTP handler does
+     * both for you (GET /oauth/google).
+     */
+    startOAuth: (input: { provider: unknown; redirectTo?: unknown }) => oauth.start(input),
+
+    /**
+     * Finishes the provider sign-in: checks state and PKCE, gets the verified
+     * profile, finds, links or creates the user, and starts a session.
+     */
+    async finishOAuth(
+      input: { provider: unknown; code: unknown; state: unknown; sealedState: unknown; error?: unknown },
+      context: RequestContext = {},
+    ): Promise<Result<SignedIn & { redirectTo: string; isNewUser: boolean }>> {
+      const blocked = await limited([["signInPerIp", context.ipAddress]]);
+      if (blocked) return blocked;
+
+      const finished = await oauth.finish(input);
+      if (!finished.ok) return finished;
+
+      const resolved = await resolveOAuthUser(finished.data.profile);
+      if (!resolved.ok) return resolved;
+
+      const session = await sessions.create(db, resolved.data.user.id, context);
+
+      return ok({
+        user: toUser(resolved.data.user),
+        session,
+        redirectTo: finished.data.redirectTo,
+        isNewUser: resolved.data.isNewUser,
+      });
+    },
+
     /* ---------------------- Roles and permissions -------------------- */
 
     /**
@@ -840,6 +1319,34 @@ export function createAuth(config: RusAuthConfig) {
       return changeRole(access.data.user, "remove", input);
     },
 
+    /**
+     * Deletes another user. Needs "users:delete", and the actor must have
+     * every permission the target has. Users who manage roles can only be
+     * deleted by a full admin. Use deleteAccount for your own account.
+     */
+    async deleteUser(token: unknown, input: { userId: unknown }): Promise<Result<{ deleted: true }>> {
+      const access = await authorizeToken(token, { permission: BUILT_IN_PERMISSIONS.usersDelete });
+      if (!access.ok) return access;
+
+      const actor = access.data.user;
+      const target =
+        typeof input.userId === "string" && input.userId.length <= 64 ? await db.findUserById(input.userId) : null;
+      if (!target) return fail("USER_NOT_FOUND");
+
+      if (target.id === actor.id) {
+        return fail("INVALID_INPUT", { message: "Use deleteAccount to delete your own account." });
+      }
+
+      const targetUser = toUser(target);
+      const managesRoles = targetUser.roles.some((role) => roleModel.protectedRoles.has(role));
+
+      if ((managesRoles && !actor.permissions.includes("*")) || !canManageRole(actor.permissions, targetUser.permissions)) {
+        return fail("PERMISSION_DENIED", { message: "You can only delete users whose permissions you have yourself." });
+      }
+
+      return deleteUserRecord(target, { keepLastAdmin: true });
+    },
+
     /* --------------------------- Maintenance ------------------------- */
 
     /**
@@ -875,6 +1382,23 @@ export function createAuth(config: RusAuthConfig) {
       const user = await db.findUserByEmail(normalizeEmail(email));
       return user ? ok({ user: toUser(user) }) : fail("USER_NOT_FOUND");
     },
+    /** Deletes any user. Runs beforeDelete; refuses the last admin unless allowed. */
+    async deleteUser(userId: string, options: { allowDeletingLastAdmin?: boolean } = {}): Promise<Result<{ deleted: true }>> {
+      const user = await db.findUserById(userId);
+      if (!user) return fail("USER_NOT_FOUND");
+      return deleteUserRecord(user, { keepLastAdmin: options.allowDeletingLastAdmin !== true });
+    },
+    /** Sets profile fields without a session (for example from a seed script). */
+    async updateUser(userId: string, input: { name?: string | null; image?: string | null }): Promise<Result<{ user: User }>> {
+      const name = "name" in input ? normalizeName(input.name) : null;
+      if (name === undefined) return fail("INVALID_INPUT", { details: { field: "name" } });
+
+      const updated = await db.updateUser(userId, {
+        ...("name" in input ? { name } : {}),
+        ...("image" in input ? { image: input.image ?? null } : {}),
+      });
+      return updated ? ok({ user: toUser(updated) }) : fail("USER_NOT_FOUND");
+    },
   };
 
   return {
@@ -885,6 +1409,8 @@ export function createAuth(config: RusAuthConfig) {
       permissionsOf: (role: string) => [...(roleModel.roles.get(role) ?? [])],
     },
     options: {
+      oauthProviders: [...oauth.providers],
+      oauthStateMaxAge: oauth.maxAge,
       session: sessionOptions,
       verification: verificationOptions,
       passwordPolicy: { minLength: policy.minLength, maxLength: policy.maxLength },
