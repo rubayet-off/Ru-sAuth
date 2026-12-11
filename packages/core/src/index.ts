@@ -2,6 +2,8 @@ export {
   createAuth,
   type AccessRule,
   type AccountConfig,
+  type AuthHooks,
+  type SignInMethod,
   type ImageConfig,
   type ConfirmMethod,
   type Confirmation,
@@ -46,6 +48,16 @@ export {
   type RolesConfig,
 } from "./rbac.ts";
 export {
+  DEFAULT_ORGANIZATION_ROLES,
+  MANAGE_ALL_ORGANIZATIONS,
+  ORGANIZATION_PERMISSIONS,
+  slugify,
+  type Membership,
+  type MemberView,
+  type OrganizationsConfig,
+} from "./organizations.ts";
+export { otpauthUrl, verifyTotp } from "./totp.ts";
+export {
   safeRedirectPath,
   type GoogleProviderConfig,
   type OAuthConfig,
@@ -55,6 +67,9 @@ export {
 export {
   UniqueViolationError,
   type OAuthAccountRecord,
+  type OrganizationRecord,
+  type MemberRecord,
+  type InvitationRecord,
   type ImageFormat,
   type StorageAdapter,
   type StoredFile,

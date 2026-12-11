@@ -1,6 +1,6 @@
 import { headers } from "next/headers";
 
-import type { AccessRule, Session, User } from "@rusauth/core";
+import type { AccessRule, Membership, Session, User } from "@rusauth/core";
 import type { RusAuthHandler } from "@rusauth/core/http";
 
 /**
@@ -54,6 +54,24 @@ async function requestHeaders(): Promise<Headers> {
   const copy = new Headers();
   incoming.forEach((value, name) => copy.append(name, value));
   return copy;
+}
+
+/**
+ * Organization check for Server Components, Server Actions and Route
+ * Handlers: is the signed-in user a member allowed to do `permission`?
+ */
+export async function authorizeOrganizationServer(
+  handler: RusAuthHandler,
+  rule: { organizationId: string; permission?: string | string[]; role?: string | string[] },
+): Promise<
+  | { ok: true; user: User; session: Session; membership: Membership }
+  | { ok: false; reason: "unauthenticated" | "forbidden" | "not-found" }
+> {
+  const result = await handler.authorizeOrganization(await requestHeaders(), rule);
+  if (result.ok) return { ok: true as const, ...result.data };
+  const reason =
+    result.error.code === "UNAUTHORIZED" ? "unauthenticated" : result.error.code === "PERMISSION_DENIED" ? "forbidden" : "not-found";
+  return { ok: false as const, reason: reason as "unauthenticated" | "forbidden" | "not-found" };
 }
 
 export { hasPermission, hasRole } from "@rusauth/core";

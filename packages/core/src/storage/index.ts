@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 
 import type { ImageFormat, StorageAdapter, StoredFile, UploadTicket } from "../types.ts";
 
+export { s3Storage, signS3Request, sigV4SigningKey, sniffImageFormat, type S3Options } from "./s3.ts";
+
 /* ------------------------------------------------------------------ */
 /* Cloudinary                                                          */
 /* ------------------------------------------------------------------ */

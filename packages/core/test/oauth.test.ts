@@ -196,6 +196,19 @@ for (const kind of adapterKinds()) {
       assert.equal(!result.ok && result.error.code, "OAUTH_EMAIL_NOT_VERIFIED");
     });
 
+    test("with sign-up closed, Google signs in existing accounts but creates none", async () => {
+      const t = await oauthSetup(kind, { signUp: { enabled: false } });
+
+      const stranger = await t.signInWithGoogle();
+      assert.equal(!stranger.ok && stranger.error.code, "SIGN_UP_DISABLED");
+      assert.equal(await t.db.findUserByEmail("person@gmail.com"), null);
+
+      assert.ok((await t.auth.admin.createUser({ email: "person@gmail.com" })).ok);
+      const member = await t.signInWithGoogle();
+      assert.ok(member.ok);
+      assert.equal(member.data.isNewUser, false);
+    });
+
     test("pre-hijacking: an unverified sign-up with that email is replaced", async () => {
       const t = await oauthSetup(kind);
       const attacker = await t.api.signUp({ email: "person@gmail.com", password: "attacker chose this" });

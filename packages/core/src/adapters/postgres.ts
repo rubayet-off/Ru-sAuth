@@ -1,7 +1,10 @@
 import {
   UniqueViolationError,
   type DatabaseAdapter,
+  type InvitationRecord,
+  type MemberRecord,
   type OAuthAccountRecord,
+  type OrganizationRecord,
   type SessionRecord,
   type UserPatch,
   type UserRecord,
@@ -128,6 +131,60 @@ CREATE INDEX rusauth_accounts_user_id_idx ON rusauth_accounts (user_id);
 ALTER TABLE rusauth_users ADD COLUMN image_key text;
 `,
   },
+  {
+    version: 5,
+    name: "suspension_two_factor",
+    sql: `
+ALTER TABLE rusauth_users
+  ADD COLUMN banned_at timestamptz,
+  ADD COLUMN ban_reason text,
+  ADD COLUMN banned_until timestamptz,
+  ADD COLUMN two_factor_secret text,
+  ADD COLUMN two_factor_enabled_at timestamptz,
+  ADD COLUMN two_factor_last_step bigint;
+
+CREATE TABLE rusauth_backup_codes (
+  user_id   text NOT NULL REFERENCES rusauth_users (id) ON DELETE CASCADE,
+  code_hash text NOT NULL,
+  PRIMARY KEY (user_id, code_hash)
+);
+`,
+  },
+  {
+    version: 6,
+    name: "organizations",
+    sql: `
+CREATE TABLE rusauth_organizations (
+  id         text PRIMARY KEY,
+  slug       text NOT NULL CHECK (slug ~ '^[a-z0-9][a-z0-9-]{1,46}[a-z0-9]$'),
+  name       text NOT NULL,
+  created_at timestamptz NOT NULL,
+  updated_at timestamptz NOT NULL
+);
+CREATE UNIQUE INDEX rusauth_organizations_slug_key ON rusauth_organizations (slug);
+
+CREATE TABLE rusauth_members (
+  organization_id text NOT NULL REFERENCES rusauth_organizations (id) ON DELETE CASCADE,
+  user_id         text NOT NULL REFERENCES rusauth_users (id) ON DELETE CASCADE,
+  role            text NOT NULL CHECK (role ~ '^[a-z][a-z0-9_-]{0,31}$'),
+  created_at      timestamptz NOT NULL,
+  PRIMARY KEY (organization_id, user_id)
+);
+CREATE INDEX rusauth_members_user_id_idx ON rusauth_members (user_id);
+
+CREATE TABLE rusauth_invitations (
+  id              text PRIMARY KEY,
+  organization_id text NOT NULL REFERENCES rusauth_organizations (id) ON DELETE CASCADE,
+  email           text NOT NULL,
+  role            text NOT NULL,
+  invited_by      text,
+  created_at      timestamptz NOT NULL,
+  expires_at      timestamptz NOT NULL
+);
+CREATE UNIQUE INDEX rusauth_invitations_org_email_key ON rusauth_invitations (organization_id, email);
+CREATE INDEX rusauth_invitations_email_idx ON rusauth_invitations (email);
+`,
+  },
 ];
 
 const MIGRATION_TABLE = `
@@ -232,6 +289,12 @@ function userFrom(row: Row): UserRecord {
     name: toStr(row.name),
     image: toStr(row.image),
     imageKey: toStr(row.image_key),
+    bannedAt: row.banned_at == null ? null : toDate(row.banned_at),
+    banReason: toStr(row.ban_reason),
+    bannedUntil: row.banned_until == null ? null : toDate(row.banned_until),
+    twoFactorSecret: toStr(row.two_factor_secret),
+    twoFactorEnabledAt: row.two_factor_enabled_at == null ? null : toDate(row.two_factor_enabled_at),
+    twoFactorLastStep: row.two_factor_last_step == null ? null : Number(row.two_factor_last_step),
     passwordHash: toStr(row.password_hash),
     roles: toRoles(row.roles),
     createdAt: toDate(row.created_at),
@@ -275,6 +338,26 @@ function accountFrom(row: Row): OAuthAccountRecord {
   };
 }
 
+function orgFrom(row: Row): OrganizationRecord {
+  return { id: String(row.id), slug: String(row.slug), name: String(row.name), createdAt: toDate(row.created_at), updatedAt: toDate(row.updated_at) };
+}
+
+function memberFrom(row: Row): MemberRecord {
+  return { organizationId: String(row.organization_id), userId: String(row.user_id), role: String(row.role), createdAt: toDate(row.created_at) };
+}
+
+function invitationFrom(row: Row): InvitationRecord {
+  return {
+    id: String(row.id),
+    organizationId: String(row.organization_id),
+    email: String(row.email),
+    role: String(row.role),
+    invitedBy: toStr(row.invited_by),
+    createdAt: toDate(row.created_at),
+    expiresAt: toDate(row.expires_at),
+  };
+}
+
 function isUniqueViolation(error: unknown): boolean {
   return typeof error === "object" && error !== null && (error as { code?: unknown }).code === "23505";
 }
@@ -285,6 +368,12 @@ const USER_COLUMNS: Record<keyof UserPatch, string> = {
   name: "name",
   image: "image",
   imageKey: "image_key",
+  bannedAt: "banned_at",
+  banReason: "ban_reason",
+  bannedUntil: "banned_until",
+  twoFactorSecret: "two_factor_secret",
+  twoFactorEnabledAt: "two_factor_enabled_at",
+  twoFactorLastStep: "two_factor_last_step",
   passwordHash: "password_hash",
 };
 
@@ -518,6 +607,157 @@ export function postgresAdapter(pool: PoolLike, options: PostgresAdapterOptions 
         return rows.map(userFrom);
       },
 
+      async advanceTwoFactorStep(userId, step) {
+        const result = await q(
+          `UPDATE rusauth_users SET two_factor_last_step = $2
+           WHERE id = $1 AND (two_factor_last_step IS NULL OR two_factor_last_step < $2)`,
+          [userId, step],
+        );
+        return (result.rowCount ?? 0) > 0;
+      },
+
+      async replaceBackupCodes(userId, codeHashes) {
+        await q("DELETE FROM rusauth_backup_codes WHERE user_id = $1", [userId]);
+        if (codeHashes.length > 0) {
+          // Plain placeholders: every driver supports them (not all send arrays).
+          const values = codeHashes.map((_, i) => `($1, $${i + 2})`).join(", ");
+          await q(`INSERT INTO rusauth_backup_codes (user_id, code_hash) VALUES ${values}`, [userId, ...codeHashes]);
+        }
+      },
+
+      async consumeBackupCode(userId, codeHash) {
+        const result = await q("DELETE FROM rusauth_backup_codes WHERE user_id = $1 AND code_hash = $2", [userId, codeHash]);
+        return (result.rowCount ?? 0) > 0;
+      },
+
+      async countBackupCodes(userId) {
+        const { rows } = await q("SELECT count(*) AS n FROM rusauth_backup_codes WHERE user_id = $1", [userId]);
+        return Number(rows[0]?.n ?? 0);
+      },
+
+      async createOrganization(o) {
+        try {
+          await q("INSERT INTO rusauth_organizations (id, slug, name, created_at, updated_at) VALUES ($1, $2, $3, $4, $5)", [
+            o.id, o.slug, o.name, o.createdAt, o.updatedAt,
+          ]);
+        } catch (error) {
+          if (isUniqueViolation(error)) throw new UniqueViolationError("slug");
+          throw error;
+        }
+      },
+      async findOrganization(id) {
+        const { rows } = await q("SELECT * FROM rusauth_organizations WHERE id = $1", [id]);
+        return rows[0] ? orgFrom(rows[0]) : null;
+      },
+      async findOrganizationBySlug(slug) {
+        const { rows } = await q("SELECT * FROM rusauth_organizations WHERE slug = $1", [slug]);
+        return rows[0] ? orgFrom(rows[0]) : null;
+      },
+      async updateOrganization(id, patch) {
+        try {
+          const { rows } = await q(
+            `UPDATE rusauth_organizations SET name = COALESCE($2, name), slug = COALESCE($3, slug), updated_at = $4
+             WHERE id = $1 RETURNING *`,
+            [id, patch.name ?? null, patch.slug ?? null, now()],
+          );
+          return rows[0] ? orgFrom(rows[0]) : null;
+        } catch (error) {
+          if (isUniqueViolation(error)) throw new UniqueViolationError("slug");
+          throw error;
+        }
+      },
+      async deleteOrganization(id) {
+        return ((await q("DELETE FROM rusauth_organizations WHERE id = $1", [id])).rowCount ?? 0) > 0;
+      },
+      async addMember(m) {
+        try {
+          const result = await q(
+            `INSERT INTO rusauth_members (organization_id, user_id, role, created_at) VALUES ($1, $2, $3, $4)
+             ON CONFLICT (organization_id, user_id) DO NOTHING`,
+            [m.organizationId, m.userId, m.role, m.createdAt],
+          );
+          return (result.rowCount ?? 0) > 0;
+        } catch (error) {
+          if ((error as { code?: unknown }).code === "23503") return false;
+          throw error;
+        }
+      },
+      async findMember(orgId, userId) {
+        const { rows } = await q("SELECT * FROM rusauth_members WHERE organization_id = $1 AND user_id = $2", [orgId, userId]);
+        return rows[0] ? memberFrom(rows[0]) : null;
+      },
+      async listMembers(orgId) {
+        const { rows } = await q("SELECT * FROM rusauth_members WHERE organization_id = $1 ORDER BY created_at, user_id", [orgId]);
+        return rows.map(memberFrom);
+      },
+      async listUserMemberships(userId) {
+        const { rows } = await q(
+          `SELECT m.organization_id, m.user_id, m.role, m.created_at AS member_created_at, o.*
+           FROM rusauth_members m JOIN rusauth_organizations o ON o.id = m.organization_id
+           WHERE m.user_id = $1 ORDER BY o.name, o.id`,
+          [userId],
+        );
+        return rows.map((row) => ({
+          member: memberFrom({ ...row, created_at: row.member_created_at }),
+          organization: orgFrom(row),
+        }));
+      },
+      async setMemberRole(orgId, userId, role, { protectedRoles }) {
+        // Lock the organization's members first, so two changes at once are
+        // serialised and the second sees the first one's result.
+        const { rows } = await q(
+          `WITH locked AS (
+             SELECT user_id, role FROM rusauth_members WHERE organization_id = $1 FOR UPDATE
+           ),
+           target AS (SELECT role FROM locked WHERE user_id = $2),
+           allowed AS (
+             SELECT EXISTS (SELECT 1 FROM target) AS found,
+                    NOT EXISTS (SELECT 1 FROM target WHERE role = ANY($4::text[]))
+                      OR ($3::text IS NOT NULL AND $3::text = ANY($4::text[]))
+                      OR EXISTS (SELECT 1 FROM locked WHERE user_id <> $2 AND role = ANY($4::text[])) AS ok
+           ),
+           updated AS (
+             UPDATE rusauth_members SET role = $3
+             WHERE organization_id = $1 AND user_id = $2 AND $3::text IS NOT NULL AND (SELECT ok FROM allowed)
+             RETURNING 1
+           ),
+           deleted AS (
+             DELETE FROM rusauth_members
+             WHERE organization_id = $1 AND user_id = $2 AND $3::text IS NULL AND (SELECT ok FROM allowed)
+             RETURNING 1
+           )
+           SELECT (SELECT found FROM allowed) AS found, (SELECT ok FROM allowed) AS ok`,
+          [orgId, userId, role, `{${protectedRoles.join(",")}}`],
+        );
+        const row = rows[0]!;
+        if (!toBool(row.found)) return "not-found";
+        return toBool(row.ok) ? "done" : "last-owner";
+      },
+      async createInvitation(i) {
+        await q(
+          `INSERT INTO rusauth_invitations (id, organization_id, email, role, invited_by, created_at, expires_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)
+           ON CONFLICT (organization_id, email) DO UPDATE SET id = EXCLUDED.id, role = EXCLUDED.role,
+             invited_by = EXCLUDED.invited_by, created_at = EXCLUDED.created_at, expires_at = EXCLUDED.expires_at`,
+          [i.id, i.organizationId, i.email, i.role, i.invitedBy, i.createdAt, i.expiresAt],
+        );
+      },
+      async findInvitation(id) {
+        const { rows } = await q("SELECT * FROM rusauth_invitations WHERE id = $1", [id]);
+        return rows[0] ? invitationFrom(rows[0]) : null;
+      },
+      async listInvitations(orgId) {
+        const { rows } = await q("SELECT * FROM rusauth_invitations WHERE organization_id = $1 ORDER BY created_at", [orgId]);
+        return rows.map(invitationFrom);
+      },
+      async listInvitationsByEmail(email) {
+        const { rows } = await q("SELECT * FROM rusauth_invitations WHERE email = $1 ORDER BY created_at", [email]);
+        return rows.map(invitationFrom);
+      },
+      async deleteInvitation(id) {
+        return ((await q("DELETE FROM rusauth_invitations WHERE id = $1", [id])).rowCount ?? 0) > 0;
+      },
+
       async findOAuthAccount(provider, providerAccountId) {
         const { rows } = await q(
           "SELECT * FROM rusauth_accounts WHERE provider = $1 AND provider_account_id = $2",
@@ -567,6 +807,7 @@ export function postgresAdapter(pool: PoolLike, options: PostgresAdapterOptions 
         const sessions = await q("DELETE FROM rusauth_sessions WHERE expires_at <= $1", [time]);
         const verifications = await q("DELETE FROM rusauth_verifications WHERE expires_at <= $1", [time]);
         await q("DELETE FROM rusauth_rate_limits WHERE reset_at <= $1", [time]);
+        await q("DELETE FROM rusauth_invitations WHERE expires_at <= $1", [time]);
         const users = await q(
           "DELETE FROM rusauth_users WHERE email_verified = false AND created_at < $1",
           [unverifiedUsersCreatedBefore],

@@ -92,13 +92,23 @@ export function createVerificationEngine(deps: VerificationDeps) {
     async issue(
       db: DatabaseAdapter,
       input: { userId: string; email: string; purpose: VerificationPurpose },
-      delivery: { background?: (task: Promise<unknown>) => void } = {},
+      delivery: {
+        background?: (task: Promise<unknown>) => void;
+        /** Builds a link for the email from the new code. */
+        link?: (challenge: { verificationId: string; code: string }) => string;
+      } = {},
     ): Promise<{ challenge: CodeChallenge; sent: boolean; reused: boolean }> {
       const latest = await db.findLatestVerification(input.userId, input.purpose);
 
       // Reuse only a code sent to the same address: asking to change email
       // to a different address must not return the earlier address's code.
-      if (latest && latest.email === input.email && cooldownLeft(latest) > 0 && latest.expiresAt > now()) {
+      if (
+        latest &&
+        latest.email === input.email &&
+        latest.attempts < options.maxAttempts &&
+        cooldownLeft(latest) > 0 &&
+        latest.expiresAt > now()
+      ) {
         return { challenge: challengeOf(latest), sent: false, reused: true };
       }
 
@@ -126,6 +136,7 @@ export function createVerificationEngine(deps: VerificationDeps) {
         purpose: input.purpose,
         expiresInMinutes: Math.round(options.expiresIn / 60),
         to: input.email,
+        ...(delivery.link ? { link: delivery.link({ verificationId: id, code }) } : {}),
       });
 
       const sending = deps.email.send({ to: input.email, ...content }).then(
@@ -182,10 +193,11 @@ export function createVerificationEngine(deps: VerificationDeps) {
 
       const counted = await db.consumeVerificationAttempt(record.id, options.maxAttempts);
 
-      if (!counted) {
-        await db.deleteVerification(record.id);
-        return fail("TOO_MANY_ATTEMPTS");
-      }
+      // Out of attempts. The record is not deleted here: another request
+      // that was counted in time (it may carry the right code) must still be
+      // able to use it. It can take no more attempts, a new code replaces
+      // it, and cleanup() removes it.
+      if (!counted) return fail("TOO_MANY_ATTEMPTS");
 
       const matches = keys
         .all("otp")
@@ -196,10 +208,7 @@ export function createVerificationEngine(deps: VerificationDeps) {
       if (!matches) {
         const remaining = options.maxAttempts - counted.attempts;
 
-        if (remaining <= 0) {
-          await db.deleteVerification(record.id);
-          return fail("TOO_MANY_ATTEMPTS");
-        }
+        if (remaining <= 0) return fail("TOO_MANY_ATTEMPTS");
 
         return fail("INVALID_CODE", { details: { attemptsRemaining: remaining } });
       }

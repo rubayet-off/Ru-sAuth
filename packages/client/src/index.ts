@@ -14,6 +14,12 @@ export interface ClientUser {
   name: string | null;
   image: string | null;
   hasPassword: boolean;
+  twoFactorEnabled: boolean;
+  /** True while suspended; bannedUntil null means until lifted. */
+  banned: boolean;
+  bannedAt: string | null;
+  banReason: string | null;
+  bannedUntil: string | null;
   /** Role names, e.g. ["customer", "seller"]. */
   roles: string[];
   /** Everything those roles allow, e.g. ["order:create", "product:*"]. */
@@ -58,7 +64,7 @@ export type ImageFormat = "png" | "jpg" | "webp" | "gif" | "avif";
 /** A signed upload straight to the storage service (from createImageUpload). */
 export interface ImageUploadTicket {
   uploadId: string;
-  upload: { url: string; method: "POST"; fields: Record<string, string>; fileField: string };
+  upload: { url: string; method: "POST"; fields: Record<string, string>; fileField: string; contentTypeField?: string };
   formats: ImageFormat[];
   maxBytes: number;
   expiresAt: string;
@@ -71,6 +77,41 @@ const MIME: Record<ImageFormat, string[]> = {
   gif: ["image/gif"],
   avif: ["image/avif"],
 };
+
+export interface ClientOrganization {
+  id: string;
+  slug: string;
+  name: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** The signed-in user's place in one organization. */
+export interface ClientMembership {
+  organization: ClientOrganization;
+  role: string | null;
+  permissions: string[];
+}
+
+export interface ClientMember {
+  userId: string;
+  name: string | null;
+  email: string;
+  image: string | null;
+  role: string;
+  joinedAt: string;
+}
+
+export interface ClientInvitation {
+  id: string;
+  organizationId: string;
+  email: string;
+  role: string;
+  invitedBy: string | null;
+  createdAt: string;
+  expiresAt: string;
+  organizationName?: string;
+}
 
 export type ClientResult<T> = { ok: true; data: T } | { ok: false; error: ClientError };
 
@@ -242,6 +283,14 @@ export function createAuthClient(options: ClientOptions = {}) {
     signIn: async (input: { email: string; password: string }) =>
       afterSignIn(await request<SignedIn>("POST", "/sign-in", input)),
 
+    /** Emails a sign-in code (email-code sign-in must be on in the server config). */
+    requestSignInCode: (input: { email: string; name?: string }) =>
+      request<{ verification: Challenge }>("POST", "/sign-in/code/request", input),
+
+    /** Signs in with the emailed code. May answer TWO_FACTOR_REQUIRED. */
+    signInWithCode: async (input: { verificationId: string; code: string }) =>
+      afterSignIn(await request<SignedIn & { isNewUser: boolean }>("POST", "/sign-in/code", input)),
+
     signOut: async () => afterSignOut(await request<{ signedOut: true }>("POST", "/sign-out")),
 
     /** The current user and session, or UNAUTHORIZED. Also refreshes the cookie. */
@@ -316,6 +365,66 @@ export function createAuthClient(options: ClientOptions = {}) {
     deleteAccount: async (input: { confirm?: Confirmation } = {}) =>
       afterSignOut(await request<{ deleted: true }>("POST", "/account/delete", input)),
 
+    /* ------------------------- organizations ------------------------ */
+
+    organizations: {
+      list: () => request<{ organizations: ClientMembership[] }>("GET", "/organizations"),
+      create: (input: { name: string; slug?: string }) => request<ClientMembership>("POST", "/organizations/create", input),
+      get: (input: { organizationId?: string; slug?: string }) => {
+        const params = new URLSearchParams(input as Record<string, string>);
+        return request<ClientMembership>("GET", `/organization?${params.toString()}`);
+      },
+      update: (input: { organizationId: string; name?: string; slug?: string }) =>
+        request<{ organization: ClientOrganization }>("POST", "/organizations/update", input),
+      delete: (input: { organizationId: string }) => request<{ deleted: true }>("POST", "/organizations/delete", input),
+      members: (input: { organizationId: string }) =>
+        request<{ members: ClientMember[] }>("GET", `/organization/members?organizationId=${encodeURIComponent(input.organizationId)}`),
+      invite: (input: { organizationId: string; email: string; role: string }) =>
+        request<{ invitation: ClientInvitation }>("POST", "/organizations/invite", input),
+      invitations: (input: { organizationId: string }) =>
+        request<{ invitations: ClientInvitation[] }>(
+          "GET",
+          `/organization/invitations?organizationId=${encodeURIComponent(input.organizationId)}`,
+        ),
+      cancelInvitation: (input: { invitationId: string }) =>
+        request<{ cancelled: true }>("POST", "/organizations/invitations/cancel", input),
+      /** Invitations for the signed-in user's email. */
+      myInvitations: () => request<{ invitations: ClientInvitation[] }>("GET", "/invitations"),
+      accept: (input: { invitationId: string }) => request<ClientMembership>("POST", "/invitations/accept", input),
+      decline: (input: { invitationId: string }) => request<{ declined: true }>("POST", "/invitations/decline", input),
+      changeRole: (input: { organizationId: string; userId: string; role: string }) =>
+        request<{ done: true }>("POST", "/organizations/members/role", input),
+      removeMember: (input: { organizationId: string; userId: string }) =>
+        request<{ done: true }>("POST", "/organizations/members/remove", input),
+      leave: (input: { organizationId: string }) => request<{ done: true }>("POST", "/organizations/leave", input),
+      transferOwnership: (input: { organizationId: string; userId: string }) =>
+        request<{ done: true }>("POST", "/organizations/transfer", input),
+    },
+
+    /* ---------------------- two-factor sign-in ---------------------- */
+
+    /**
+     * Second step of sign-in when signIn() returned TWO_FACTOR_REQUIRED:
+     * pass `error.details.ticket` with a code from the app (or a backup
+     * code). After Google sign-in the ticket is in a cookie: leave it out.
+     */
+    verifyTwoFactor: async (input: { ticket?: string; code?: string; backupCode?: string }) =>
+      afterSignIn(await request<SignedIn & { usedBackupCode: boolean }>("POST", "/two-factor/verify", input)),
+
+    twoFactor: {
+      status: () => request<{ enabled: boolean; backupCodesRemaining: number }>("GET", "/two-factor/status"),
+      /** Returns the secret and an otpauth:// link to show as a QR code. */
+      startSetup: (input: { confirm?: Confirmation } = {}) =>
+        request<{ secret: string; otpauthUrl: string }>("POST", "/two-factor/setup", input),
+      /** The first code from the app turns it on; returns backup codes to show once. */
+      enable: (input: { code: string }) =>
+        request<{ backupCodes: string[]; revokedSessions: number }>("POST", "/two-factor/enable", input),
+      disable: (input: { code?: string; backupCode?: string }) =>
+        request<{ user: ClientUser }>("POST", "/two-factor/disable", input),
+      regenerateBackupCodes: (input: { code: string }) =>
+        request<{ backupCodes: string[] }>("POST", "/two-factor/backup-codes", input),
+    },
+
     /* ------------------------ profile image ------------------------- */
 
     /** Step 1: a signed ticket for uploading straight to storage. */
@@ -352,6 +461,7 @@ export function createAuthClient(options: ClientOptions = {}) {
 
       const form = new FormData();
       for (const [name, value] of Object.entries(upload.fields)) form.append(name, value);
+      if (upload.contentTypeField) form.append(upload.contentTypeField, file.type || "application/octet-stream");
       form.append(upload.fileField, file);
 
       let response: Response;
@@ -409,6 +519,19 @@ export function createAuthClient(options: ClientOptions = {}) {
       removeRole: (input: { userId: string; role: string }) =>
         request<{ user: ClientUser }>("POST", "/admin/roles/remove", input),
       deleteUser: (input: { userId: string }) => request<{ deleted: true }>("POST", "/admin/users/delete", input),
+      /** Needs "users:ban". `until` (ISO date) makes it temporary. */
+      banUser: (input: { userId: string; reason?: string; until?: string }) =>
+        request<{ user: ClientUser }>("POST", "/admin/users/ban", input),
+      unbanUser: (input: { userId: string }) => request<{ user: ClientUser }>("POST", "/admin/users/unban", input),
+      /** Needs "users:read". */
+      listUserSessions: (input: { userId: string }) =>
+        request<{ sessions: (ClientSession & { current: boolean })[] }>(
+          "GET",
+          `/admin/user/sessions?userId=${encodeURIComponent(input.userId)}`,
+        ),
+      /** Needs "sessions:revoke". */
+      revokeUserSessions: (input: { userId: string }) =>
+        request<{ revoked: number }>("POST", "/admin/users/revoke-sessions", input),
     },
 
     /**

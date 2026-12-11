@@ -91,7 +91,7 @@ export function safeEqualHex(a: string, b: string): boolean {
   return left.length === right.length && timingSafeEqual(left, right);
 }
 
-export type KeyPurpose = "otp" | "rate-limit" | "reset" | "oauth" | "upload";
+export type KeyPurpose = "otp" | "rate-limit" | "reset" | "oauth" | "upload" | "two-factor";
 
 export interface KeyRing {
   /** Key used for anything new. */

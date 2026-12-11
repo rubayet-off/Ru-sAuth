@@ -160,6 +160,21 @@ export interface PasswordPolicy {
   minLength: number;
   /** Default 128. Caps the cost of hashing very long inputs. */
   maxLength: number;
+  /**
+   * Characters the password must contain. All off by default (NIST prefers
+   * length over composition rules), but many sites want them:
+   * `{ letter: true, number: true, symbol: true }`.
+   * - letter / lowercase / uppercase: any alphabet, not only A-Z
+   * - number: any digit
+   * - symbol: anything that is not a letter, digit or space (!, @, #, ...)
+   */
+  require?: {
+    letter?: boolean;
+    lowercase?: boolean;
+    uppercase?: boolean;
+    number?: boolean;
+    symbol?: boolean;
+  };
   /** Extra checks, e.g. a breached-password lookup. Return problems found. */
   validate?: (
     password: string,
@@ -190,6 +205,13 @@ export async function checkPassword(
   if (context.email && password.toLowerCase() === context.email.toLowerCase()) {
     problems.push("same_as_email");
   }
+
+  const need = policy.require ?? {};
+  if (need.letter && !/\p{L}/u.test(password)) problems.push("missing_letter");
+  if (need.lowercase && !/\p{Ll}/u.test(password)) problems.push("missing_lowercase");
+  if (need.uppercase && !/\p{Lu}/u.test(password)) problems.push("missing_uppercase");
+  if (need.number && !/\p{N}/u.test(password)) problems.push("missing_number");
+  if (need.symbol && !/[^\p{L}\p{N}\s]/u.test(password)) problems.push("missing_symbol");
 
   if (problems.length === 0 && policy.validate) {
     problems.push(...(await policy.validate(password, context)));

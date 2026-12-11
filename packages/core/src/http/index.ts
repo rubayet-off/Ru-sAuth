@@ -40,6 +40,14 @@ export interface HandlerOptions {
    * the server is reached directly, or pass `ipAddress` to handle().
    */
   trustProxyHeaders?: boolean;
+  twoFactor?: {
+    /**
+     * Where the browser goes when Google sign-in needs the second factor.
+     * The page asks for the code and posts it to /two-factor/verify; the
+     * ticket waits in a short HttpOnly cookie. Default "/two-factor".
+     */
+    redirect?: string;
+  };
   oauth?: {
     /**
      * Where the browser goes when a provider sign-in fails, with
@@ -218,6 +226,27 @@ export function createHandler(auth: RusAuth, options: HandlerOptions = {}) {
   }
 
   const errorRedirectBase = options.oauth?.errorRedirect ?? "/";
+
+  const TWO_FACTOR_COOKIE = "rusauth.two-factor";
+
+  function twoFactorCookie(request: Request, value: string, maxAgeSeconds: number): string {
+    const secure = isSecure(request);
+    const parts = [
+      `${secure ? `__Host-${TWO_FACTOR_COOKIE}` : TWO_FACTOR_COOKIE}=${value}`,
+      "Path=/",
+      "HttpOnly",
+      "SameSite=Lax",
+      `Max-Age=${Math.max(0, Math.floor(maxAgeSeconds))}`,
+    ];
+    if (secure) parts.push("Secure");
+    return parts.join("; ");
+  }
+
+  function readTwoFactorCookie(request: Request): string | null {
+    const cookies = parseCookies(request.headers.get("cookie"));
+    if (isSecure(request)) return cookies.get(`__Host-${TWO_FACTOR_COOKIE}`) ?? null;
+    return cookies.get(`__Host-${TWO_FACTOR_COOKIE}`) ?? cookies.get(TWO_FACTOR_COOKIE) ?? null;
+  }
 
   function errorRedirect(code: string): string {
     return `${errorRedirectBase}${errorRedirectBase.includes("?") ? "&" : "?"}error=${encodeURIComponent(code)}`;
@@ -481,6 +510,161 @@ export function createHandler(auth: RusAuth, options: HandlerOptions = {}) {
       method: "POST",
       run: async ({ token }) => ({ result: await api.removeImage(token) }),
     },
+    "/sign-in/code/request": {
+      method: "POST",
+      run: async ({ body, context }) => ({
+        result: await api.requestSignInCode({ email: body.email, name: body.name }, context),
+      }),
+    },
+    "/sign-in/code": {
+      method: "POST",
+      run: async ({ body, context }) =>
+        signedIn(await api.signInWithCode({ verificationId: body.verificationId, code: body.code }, context)),
+    },
+    "/two-factor/verify": {
+      method: "POST",
+      run: async ({ request, body, context }) => {
+        const ticket = typeof body.ticket === "string" ? body.ticket : readTwoFactorCookie(request);
+        const result = await api.verifyTwoFactor({ ticket, code: body.code, backupCode: body.backupCode }, context);
+        const routed = signedIn(result);
+        // The ticket is used up on success.
+        return result.ok ? { ...routed, cookies: [twoFactorCookie(request, "", 0)] } : routed;
+      },
+    },
+    "/two-factor/status": {
+      method: "GET",
+      run: async ({ token }) => ({ result: await api.twoFactorStatus(token) }),
+    },
+    "/two-factor/setup": {
+      method: "POST",
+      run: async ({ token, body, context }) => ({
+        result: await api.startTwoFactorSetup(token, { confirm: body.confirm }, context),
+      }),
+    },
+    "/two-factor/enable": {
+      method: "POST",
+      run: async ({ token, body }) => ({ result: await api.enableTwoFactor(token, { code: body.code }) }),
+    },
+    "/two-factor/disable": {
+      method: "POST",
+      run: async ({ token, body }) => ({
+        result: await api.disableTwoFactor(token, { code: body.code, backupCode: body.backupCode }),
+      }),
+    },
+    "/two-factor/backup-codes": {
+      method: "POST",
+      run: async ({ token, body }) => ({ result: await api.regenerateBackupCodes(token, { code: body.code }) }),
+    },
+    "/admin/users/ban": {
+      method: "POST",
+      run: async ({ token, body }) => ({
+        result: await api.banUser(token, { userId: body.userId, reason: body.reason, until: body.until }),
+      }),
+    },
+    "/admin/users/unban": {
+      method: "POST",
+      run: async ({ token, body }) => ({ result: await api.unbanUser(token, { userId: body.userId }) }),
+    },
+    "/admin/users/revoke-sessions": {
+      method: "POST",
+      run: async ({ token, body }) => ({ result: await api.revokeUserSessions(token, { userId: body.userId }) }),
+    },
+    "/admin/user/sessions": {
+      method: "GET",
+      run: async ({ token, url }) => ({
+        result: await api.listUserSessions(token, { userId: url.searchParams.get("userId") }),
+      }),
+    },
+    "/organizations": {
+      method: "GET",
+      run: async ({ token }) => ({ result: await api.listOrganizations(token) }),
+    },
+    "/organizations/create": {
+      method: "POST",
+      run: async ({ token, body }) => ({
+        result: await api.createOrganization(token, { name: body.name, slug: body.slug }),
+        status: 201,
+      }),
+    },
+    "/organization": {
+      method: "GET",
+      run: async ({ token, url }) => ({
+        result: await api.getOrganization(token, {
+          ...(url.searchParams.has("organizationId") ? { organizationId: url.searchParams.get("organizationId") } : {}),
+          ...(url.searchParams.has("slug") ? { slug: url.searchParams.get("slug") } : {}),
+        }),
+      }),
+    },
+    "/organizations/update": {
+      method: "POST",
+      run: async ({ token, body }) => ({
+        result: await api.updateOrganization(token, {
+          organizationId: body.organizationId,
+          ...(body.name !== undefined ? { name: body.name } : {}),
+          ...(body.slug !== undefined ? { slug: body.slug } : {}),
+        }),
+      }),
+    },
+    "/organizations/delete": {
+      method: "POST",
+      run: async ({ token, body }) => ({ result: await api.deleteOrganization(token, { organizationId: body.organizationId }) }),
+    },
+    "/organization/members": {
+      method: "GET",
+      run: async ({ token, url }) => ({
+        result: await api.listMembers(token, { organizationId: url.searchParams.get("organizationId") }),
+      }),
+    },
+    "/organizations/invite": {
+      method: "POST",
+      run: async ({ token, body, context }) => ({
+        result: await api.inviteMember(token, { organizationId: body.organizationId, email: body.email, role: body.role }, context),
+      }),
+    },
+    "/organization/invitations": {
+      method: "GET",
+      run: async ({ token, url }) => ({
+        result: await api.listInvitations(token, { organizationId: url.searchParams.get("organizationId") }),
+      }),
+    },
+    "/organizations/invitations/cancel": {
+      method: "POST",
+      run: async ({ token, body }) => ({ result: await api.cancelInvitation(token, { invitationId: body.invitationId }) }),
+    },
+    "/invitations": {
+      method: "GET",
+      run: async ({ token }) => ({ result: await api.listMyInvitations(token) }),
+    },
+    "/invitations/accept": {
+      method: "POST",
+      run: async ({ token, body }) => ({ result: await api.acceptInvitation(token, { invitationId: body.invitationId }) }),
+    },
+    "/invitations/decline": {
+      method: "POST",
+      run: async ({ token, body }) => ({ result: await api.declineInvitation(token, { invitationId: body.invitationId }) }),
+    },
+    "/organizations/members/role": {
+      method: "POST",
+      run: async ({ token, body }) => ({
+        result: await api.changeMemberRole(token, { organizationId: body.organizationId, userId: body.userId, role: body.role }),
+      }),
+    },
+    "/organizations/members/remove": {
+      method: "POST",
+      run: async ({ token, body }) => ({
+        result: await api.removeMember(token, { organizationId: body.organizationId, userId: body.userId }),
+      }),
+    },
+    "/organizations/leave": {
+      method: "POST",
+      run: async ({ token, body }) => ({ result: await api.leaveOrganization(token, { organizationId: body.organizationId }) }),
+    },
+    "/organizations/transfer": {
+      method: "POST",
+      run: async ({ token, body }) => ({
+        result: await api.transferOwnership(token, { organizationId: body.organizationId, userId: body.userId }),
+      }),
+    },
     "/admin/users/delete": {
       method: "POST",
       run: async ({ token, body }) => ({
@@ -532,6 +716,18 @@ export function createHandler(auth: RusAuth, options: HandlerOptions = {}) {
         );
         // The state is single-use: always remove it.
         const cookies = [oauthCookie(request, "", 0)];
+
+        if (!result.ok && result.error.code === "TWO_FACTOR_REQUIRED") {
+          // Ask for the second factor; the ticket waits in a short HttpOnly cookie.
+          const details = result.error.details ?? {};
+          const base = options.twoFactor?.redirect ?? "/two-factor";
+          const next = typeof details.redirectTo === "string" ? details.redirectTo : "/";
+          return {
+            result: { ok: true, data: {} },
+            redirect: `${base}${base.includes("?") ? "&" : "?"}redirectTo=${encodeURIComponent(next)}`,
+            cookies: [...cookies, twoFactorCookie(request, String(details.ticket), 300)],
+          };
+        }
 
         if (!result.ok) return { result, redirect: errorRedirect(result.error.code), cookies };
 
@@ -691,7 +887,9 @@ export function createHandler(auth: RusAuth, options: HandlerOptions = {}) {
                 : null,
             };
 
-      return respond(request, outcome.status ?? 200, { data }, cookie ? { cookie } : {});
+      const response = respond(request, outcome.status ?? 200, { data }, cookie ? { cookie } : {});
+      for (const value of outcome.cookies ?? []) response.headers.append("Set-Cookie", value);
+      return response;
     } catch (error) {
       logger.error("Unhandled error in the auth handler", error);
       return failure(request, "INTERNAL_ERROR");
@@ -714,6 +912,11 @@ export function createHandler(auth: RusAuth, options: HandlerOptions = {}) {
      * UNAUTHORIZED (not signed in) or PERMISSION_DENIED.
      */
     authorize: (headers: Headers, rule: AccessRule) => api.authorize(getToken(headers, knownSecure), rule),
+    /** Organization membership + permission check for server-side code. */
+    authorizeOrganization: (
+      headers: Headers,
+      rule: { organizationId: unknown; permission?: string | string[]; role?: string | string[] },
+    ) => api.authorizeOrganization(getToken(headers, knownSecure), rule),
   };
 }
 

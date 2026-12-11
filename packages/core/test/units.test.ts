@@ -6,9 +6,9 @@ import { createAuth } from "../src/auth.ts";
 import { createKeyRing, randomOtp } from "../src/crypto.ts";
 import { defaultCodeTemplate, memoryEmail } from "../src/email/index.ts";
 import { RusAuthConfigError } from "../src/errors.ts";
-import { createPasswordService, scryptHasher } from "../src/password.ts";
+import { checkPassword, createPasswordService, scryptHasher } from "../src/password.ts";
 import { isValidEmail, maskEmail } from "../src/validation.ts";
-import { makeClock, PASSWORD, SECRET } from "./helpers.ts";
+import { makeClock, PASSWORD, SECRET, setup } from "./helpers.ts";
 
 describe("configuration", () => {
   test("refuses a missing or short secret", () => {
@@ -208,5 +208,40 @@ describe("portability", () => {
     roots.forEach(walk);
 
     assert.deepEqual(offenders, []);
+  });
+});
+
+describe("password policy: required characters", () => {
+  const policy = { minLength: 8, maxLength: 128, require: { letter: true, number: true, symbol: true } };
+  const check = (password: string) => checkPassword(password, policy, { email: "a@example.com" });
+
+  test("letter, number and symbol are each required", async () => {
+    assert.deepEqual(await check("abcdefgh"), ["missing_number", "missing_symbol"]);
+    assert.deepEqual(await check("12345678"), ["missing_letter", "missing_symbol"]);
+    assert.deepEqual(await check("abcd1234"), ["missing_symbol"]);
+    assert.deepEqual(await check("abc 1234"), ["missing_symbol"], "a space is not a symbol");
+    assert.deepEqual(await check("abc@1234"), []);
+    assert.deepEqual(await check("পাসওয়ার্ড1!"), [], "letters from any alphabet count");
+    assert.deepEqual(await check("ab@12"), ["min_length:8"]);
+  });
+
+  test("upper and lower case can be required too", async () => {
+    const strict = { ...policy, require: { lowercase: true, uppercase: true } };
+    assert.deepEqual(await checkPassword("abcdefgh", strict, { email: "" }), ["missing_uppercase"]);
+    assert.deepEqual(await checkPassword("ABCDEFGH", strict, { email: "" }), ["missing_lowercase"]);
+    assert.deepEqual(await checkPassword("AbcdefgH", strict, { email: "" }), []);
+  });
+
+  test("sign-up reports which rules failed; too-short minimums are refused", async () => {
+    const t = await setup("memory", { password: { hasher: scryptHasher({ logN: 10 }), policy } });
+    const weak = await t.api.signUp({ email: "p@example.com", password: "abcdefgh" });
+    assert.equal(!weak.ok && weak.error.code, "WEAK_PASSWORD");
+    assert.deepEqual(!weak.ok && weak.error.details, { problems: ["missing_number", "missing_symbol"] });
+    assert.ok((await t.api.signUp({ email: "p@example.com", password: "abcd#123" })).ok);
+
+    assert.throws(
+      () => createAuth({ secret: SECRET, database: memoryAdapter(), email: { adapter: memoryEmail(), appName: "X" }, password: { policy: { minLength: 6 } } }),
+      RusAuthConfigError,
+    );
   });
 });

@@ -18,6 +18,17 @@ export interface UserRecord {
   passwordHash: string | null;
   /** Role names stored for this user (unsorted). */
   roles: string[];
+  /** Suspension: set while the account is suspended (banned). */
+  bannedAt: Date | null;
+  banReason: string | null;
+  /** Null with bannedAt set means suspended until lifted. */
+  bannedUntil: Date | null;
+  /** Encrypted TOTP secret; set during setup, kept after enabling. */
+  twoFactorSecret: string | null;
+  /** When two-factor sign-in was turned on; null when off. */
+  twoFactorEnabledAt: Date | null;
+  /** Last TOTP time step used, so a code cannot be used twice. */
+  twoFactorLastStep: number | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -27,9 +38,15 @@ export interface UserRecord {
  * `roles` holds only roles that exist in the current config, and
  * `permissions` is everything those roles grant.
  */
-export type User = Omit<UserRecord, "passwordHash" | "imageKey"> & {
+export type User = Omit<
+  UserRecord,
+  "passwordHash" | "imageKey" | "twoFactorSecret" | "twoFactorLastStep" | "twoFactorEnabledAt"
+> & {
   hasPassword: boolean;
   permissions: string[];
+  /** True while suspended (bannedUntil not yet reached). */
+  banned: boolean;
+  twoFactorEnabled: boolean;
 };
 
 export interface SessionRecord {
@@ -55,7 +72,39 @@ export type VerificationPurpose =
   | "change-email"
   /** Sent to the current address to confirm a sensitive action. */
   | "confirm-change-email"
-  | "confirm-delete-account";
+  | "confirm-delete-account"
+  | "confirm-two-factor"
+  /** Signing in with an emailed code instead of a password. */
+  | "sign-in";
+
+/** A team, shop or company inside your app. */
+export interface OrganizationRecord {
+  id: string;
+  /** Unique, URL-safe name: "rahim-electronics". */
+  slug: string;
+  name: string;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface MemberRecord {
+  organizationId: string;
+  userId: string;
+  /** The member's role inside this organization only. */
+  role: string;
+  createdAt: Date;
+}
+
+export interface InvitationRecord {
+  id: string;
+  organizationId: string;
+  /** Only the account with this (verified) email can accept. */
+  email: string;
+  role: string;
+  invitedBy: string | null;
+  createdAt: Date;
+  expiresAt: Date;
+}
 
 /** A sign-in method from an outside provider (for example Google) linked to a user. */
 export interface OAuthAccountRecord {
@@ -104,7 +153,11 @@ export interface ListUsersQuery {
 }
 
 export type UserPatch = Partial<
-  Pick<UserRecord, "email" | "emailVerified" | "name" | "image" | "imageKey" | "passwordHash">
+  Pick<
+    UserRecord,
+    | "email" | "emailVerified" | "name" | "image" | "imageKey" | "passwordHash"
+    | "bannedAt" | "banReason" | "bannedUntil" | "twoFactorSecret" | "twoFactorEnabledAt" | "twoFactorLastStep"
+  >
 >;
 
 export interface RateLimitHit {
@@ -182,6 +235,52 @@ export interface DatabaseAdapter {
   /** Newest first, ordered by (createdAt, id) descending. */
   listUsers(query: ListUsersQuery): Promise<UserRecord[]>;
 
+  /**
+   * Records a used TOTP step. Must be atomic: returns true only when `step`
+   * is greater than the stored one, so one code cannot be used twice.
+   */
+  advanceTwoFactorStep(userId: string, step: number): Promise<boolean>;
+  /** Replaces all backup code hashes of a user (empty list removes them). */
+  replaceBackupCodes(userId: string, codeHashes: string[]): Promise<void>;
+  /** Removes one backup code; true for exactly one concurrent caller. */
+  consumeBackupCode(userId: string, codeHash: string): Promise<boolean>;
+  countBackupCodes(userId: string): Promise<number>;
+
+  /** Fails with a UniqueViolation when the slug is taken. */
+  createOrganization(org: OrganizationRecord): Promise<void>;
+  findOrganization(id: string): Promise<OrganizationRecord | null>;
+  findOrganizationBySlug(slug: string): Promise<OrganizationRecord | null>;
+  /** Fails with a UniqueViolation when the new slug is taken. */
+  updateOrganization(id: string, patch: { name?: string; slug?: string }): Promise<OrganizationRecord | null>;
+  /** Also removes its members and invitations. */
+  deleteOrganization(id: string): Promise<boolean>;
+
+  /** Returns false when the user is already a member. */
+  addMember(member: MemberRecord): Promise<boolean>;
+  findMember(organizationId: string, userId: string): Promise<MemberRecord | null>;
+  listMembers(organizationId: string): Promise<MemberRecord[]>;
+  listUserMemberships(userId: string): Promise<{ member: MemberRecord; organization: OrganizationRecord }[]>;
+  /**
+   * Changes a member's role, or removes the member with role null. Must be
+   * atomic: when the member holds one of `protectedRoles` and would be the
+   * last member holding any of them, nothing changes and "last-owner" is
+   * returned, even when two changes run at once.
+   */
+  setMemberRole(
+    organizationId: string,
+    userId: string,
+    role: string | null,
+    options: { protectedRoles: string[] },
+  ): Promise<"done" | "not-found" | "last-owner">;
+
+  /** Replaces an earlier invitation for the same organization and email. */
+  createInvitation(invitation: InvitationRecord): Promise<void>;
+  findInvitation(id: string): Promise<InvitationRecord | null>;
+  listInvitations(organizationId: string): Promise<InvitationRecord[]>;
+  listInvitationsByEmail(email: string): Promise<InvitationRecord[]>;
+  /** True for exactly one concurrent caller. */
+  deleteInvitation(id: string): Promise<boolean>;
+
   findOAuthAccount(provider: string, providerAccountId: string): Promise<OAuthAccountRecord | null>;
   /** Fails with a UniqueViolation when this provider account is already linked. */
   createOAuthAccount(record: OAuthAccountRecord): Promise<void>;
@@ -223,6 +322,8 @@ export interface UploadTicket {
   fields: Record<string, string>;
   /** Then the file, under this field name. */
   fileField: string;
+  /** If set, also send the file's type (e.g. "image/png") under this field name. */
+  contentTypeField?: string;
 }
 
 /** What the storage service itself says about a stored file. */
@@ -246,7 +347,14 @@ export interface StorageAdapter {
    * formats outside `formats` and the signature must stop working by
    * `expiresAt` (or sooner).
    */
-  createUpload(input: { key: string; formats: ImageFormat[]; now: Date; expiresAt: Date }): Promise<UploadTicket>;
+  createUpload(input: {
+    key: string;
+    formats: ImageFormat[];
+    /** Largest allowed file; services that can enforce it at upload should. */
+    maxBytes: number;
+    now: Date;
+    expiresAt: Date;
+  }): Promise<UploadTicket>;
   /** Looks the file up at the service. Null when it does not exist. */
   inspect(key: string): Promise<StoredFile | null>;
   /** Deletes the file. Succeeds when it is already gone. */

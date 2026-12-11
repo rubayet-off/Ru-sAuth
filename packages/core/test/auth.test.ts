@@ -160,7 +160,7 @@ for (const kind of adapterKinds()) {
       assert.ok(!fifth.ok && fifth.error.code === "TOO_MANY_ATTEMPTS");
 
       const correctTooLate = await t.api.verifyEmail({ verificationId: id, code });
-      assert.ok(!correctTooLate.ok && correctTooLate.error.code === "INVALID_CODE");
+      assert.ok(!correctTooLate.ok && correctTooLate.error.code === "TOO_MANY_ATTEMPTS", "still refused after the limit");
     });
 
     test("codes expire", async () => {

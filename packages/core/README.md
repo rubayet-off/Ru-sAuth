@@ -16,8 +16,12 @@ You bring the database, the email provider and the UI. RusAuth does the security
 - Sign in with Google (OAuth 2.0 + OpenID Connect, with PKCE)
 - Account settings: change name, change email, delete account; your app chooses how the
   user confirms (password, emailed code, or nothing)
-- Profile photo: direct, signed upload to Cloudinary (or your own storage), checked with the
-  storage service before it is used
+- Profile photo: direct, signed upload to Cloudinary, S3 or R2, checked before it is used
+- Two-factor sign-in (authenticator apps + backup codes) and sign-in with an emailed code
+- Organizations (shops, teams): members with their own role in each organization, invitations
+- Admin tools: suspend users, end a user's sessions, create users, close sign-up
+- Hooks: your code on sign-up, sign-in, password and email changes, deletion
+- Postgres, MySQL/MariaDB and SQLite
 - Works anywhere JavaScript runs on a server: Next.js, Express, Hono, Fastify, plain Node
 
 Every function takes plain input and returns a result. It never touches requests,
@@ -205,15 +209,26 @@ await auth.api.removeRole(adminToken, { userId, role: "seller" });
 await auth.api.listUsers(adminToken, { role: "seller", search: "shop", limit: 20, cursor });
 ```
 
-**Create the first admin from a script** (trusted server code, no checks):
+**Create the first admin from a script** (trusted server code, no checks). No sign-up is
+needed: the account is verified at once and no email is sent. Without a password, the owner
+sets one with "Forgot password" or signs in with Google.
 
 ```ts
+await auth.admin.createUser({ email: "you@example.com", roles: ["admin"] }); // password?, name? too
+
+// Or promote an existing account:
 const user = await auth.admin.findUserByEmail("you@example.com");
 if (user.ok) await auth.admin.assignRole(user.data.user.id, "admin");
 ```
 
+**Closed sign-up** (office or school systems, where only admins make accounts):
+`signUp: { enabled: false }`. Then `signUp()` returns `SIGN_UP_DISABLED`, Google sign-in
+works for existing accounts only, and accounts come from `auth.admin.createUser`.
+
 Rules RusAuth enforces:
 
+- **Nobody becomes admin by signing up:** a role that can manage roles cannot be the
+  `defaultRole`; `createAuth` refuses to start with such a config.
 - **Live:** roles are read from the database on every request, so a new or removed role
   takes effect immediately, on existing sessions too.
 - **No escalation:** you can only give or take roles whose every permission you have.
@@ -353,6 +368,131 @@ What happens:
   password cannot get in (pre-hijacking).
 - `redirectTo` must be a path on your own site; anything else becomes `/`.
 
+## Databases
+
+```ts
+import { postgresAdapter, migrate } from "@rusauth/core/postgres";       // pg or @neondatabase/serverless
+import { mysqlAdapter, migrateMysql } from "@rusauth/core/mysql";        // mysql2 (MySQL 8+, MariaDB 10.5+)
+import { sqliteAdapter, migrateSqlite } from "@rusauth/core/sqlite";     // node:sqlite or better-sqlite3
+
+const pool = mysql.createPool({ uri: process.env.DATABASE_URL });
+await migrateMysql(pool);                       // once, at deploy
+const auth = createAuth({ database: mysqlAdapter(pool), ... });
+```
+
+Every feature behaves the same on each database: the same test suite runs against all of them.
+
+## Admin tools
+
+```ts
+await auth.admin.createUser({ email: "owner@shop.com", roles: ["admin"] }); // verified, no sign-up needed
+await auth.api.banUser(adminToken, { userId, reason: "Spam", until: "2026-12-31" }); // needs "users:ban"
+await auth.api.unbanUser(adminToken, { userId });
+await auth.api.listUserSessions(adminToken, { userId });     // needs "users:read"
+await auth.api.revokeUserSessions(adminToken, { userId });   // needs "sessions:revoke"
+```
+
+A suspended user's sessions end at once and sign-in answers `ACCOUNT_SUSPENDED` (only after
+the right password, so it reveals nothing to others). `until` makes it lift by itself. The
+last active admin cannot be suspended. `signUp: { enabled: false }` closes public sign-up.
+
+## Hooks
+
+```ts
+createAuth({
+  hooks: {
+    beforeSignUp: ({ email }) => email.endsWith("@company.com") || "Company emails only.",
+    onUserCreated: async (user, { method }) => db.profiles.create({ userId: user.id }),
+    onSignIn: async (user, { method, session }) => audit("sign-in", user.id),
+    onPasswordChange, onEmailChange, onSignOut, onTwoFactorChange,
+    onUserBanned, onUserUnbanned, onUserDeleted,
+  },
+});
+```
+
+"After" hooks run once the change is saved; if one throws, the error is logged and the
+user's action still succeeds. `beforeSignUp` can refuse (`SIGN_UP_REJECTED`).
+
+## Two-factor sign-in
+
+```ts
+const setup = await auth.api.startTwoFactorSetup(token, { confirm: { password } });
+// show setup.data.otpauthUrl as a QR code
+const on = await auth.api.enableTwoFactor(token, { code: "123456" }); // returns 10 backup codes once
+
+const signIn = await auth.api.signIn({ email, password });
+// → TWO_FACTOR_REQUIRED with details.ticket (5 minutes)
+await auth.api.verifyTwoFactor({ ticket, code: "654321" });   // or { ticket, backupCode }
+```
+
+TOTP (RFC 6238, works with every authenticator app). Each code works once (replays are
+refused), backup codes are stored as keyed hashes and removed when used, and attempts are
+rate limited. Google and email-code sign-in also ask for the second factor.
+`auth.admin.disableTwoFactor(userId)` helps someone who lost their phone.
+
+## Sign in with an emailed code
+
+```ts
+createAuth({ emailCodeSignIn: { enabled: true, allowSignUp: false, link: ({ verificationId, code }) => `https://myapp.com/code?v=${verificationId}&c=${code}` } });
+
+const sent = await auth.api.requestSignInCode({ email });           // same answer for unknown emails
+await auth.api.signInWithCode({ verificationId, code });
+```
+
+## Organizations (shops, teams)
+
+```ts
+createAuth({
+  roles: { customer: [], seller: ["shop:create"], support: ["organizations:manage"], admin: ["*"] },
+  organizations: {
+    roles: {
+      owner: ["*"],
+      manager: ["organization:update", "members:invite", "members:remove", "members:roles", "product:*"],
+      staff: ["product:create", "product:update"],
+    },
+    createPermission: "shop:create",   // only sellers open shops (default: anyone signed in)
+    formerOwnerRole: "manager",
+  },
+});
+
+const shop = await auth.api.createOrganization(token, { name: "Rahim Electronics" }); // creator = owner
+await auth.api.inviteMember(token, { organizationId, email: "staff@x.com", role: "staff" });
+await auth.api.acceptInvitation(staffToken, { invitationId });
+
+// In your product route:
+const access = await auth.api.authorizeOrganization(token, { organizationId, permission: "product:create" });
+```
+
+- A person can be manager in one shop and nothing in another.
+- Only the account whose verified email was invited can accept, once, within 7 days.
+- No escalation: you only give roles whose permissions you have; owner roles only by owners.
+- Every organization keeps an owner (`LAST_OWNER`), even when two owners act at once;
+  `transferOwnership` hands it over. Deleting a user who is the last owner of a shared
+  organization is refused; organizations where they were alone are deleted with them.
+- Non-members get `ORGANIZATION_NOT_FOUND`, so private organizations cannot be discovered.
+- Site staff with `organizations:manage` act as owners everywhere.
+- Next.js: `authorizeOrganizationServer(handler, { organizationId, permission })`;
+  Express: `requireOrganization(handler, { organizationId: (req) => req.params.shopId, permission })`.
+
+## Photo storage on S3 or R2
+
+```ts
+import { s3Storage } from "@rusauth/core/storage";
+
+image: {
+  storage: s3Storage({
+    bucket: "my-bucket", region: "auto",
+    accessKeyId: process.env.R2_KEY!, secretAccessKey: process.env.R2_SECRET!,
+    endpoint: "https://<account>.r2.cloudflarestorage.com",   // leave out for AWS S3
+    publicUrl: "https://images.myapp.com",
+  }),
+}
+```
+
+The presigned upload fixes the key, the size limit and an image type, so S3 refuses
+anything else; then RusAuth reads the file's first bytes to confirm the real format. The
+bucket needs CORS allowing POST from your site.
+
 ## All functions
 
 | Function | What it does |
@@ -394,8 +534,10 @@ What happens:
 `INVALID_INPUT`, `INVALID_EMAIL`, `WEAK_PASSWORD`, `INVALID_CREDENTIALS`, `UNAUTHORIZED`,
 `INVALID_CODE`, `TOO_MANY_ATTEMPTS`, `RATE_LIMITED` (with `retryAfter` seconds),
 `EMAIL_IN_USE`, `EMAIL_NOT_VERIFIED`, `PASSWORD_NOT_SET`, `PASSWORD_ALREADY_SET`,
-`SESSION_NOT_FOUND`, `PERMISSION_DENIED`, `USER_NOT_FOUND`, `INVALID_ROLE`, `LAST_ADMIN`,
+`SESSION_NOT_FOUND`, `PERMISSION_DENIED`, `USER_NOT_FOUND`, `INVALID_ROLE`, `LAST_ADMIN`, `SIGN_UP_DISABLED`,
 `CONFIRMATION_REQUIRED`, `OAUTH_FAILED`, `OAUTH_CANCELLED`, `OAUTH_EMAIL_NOT_VERIFIED`,
+`SIGN_UP_REJECTED`, `ACCOUNT_SUSPENDED`, `TWO_FACTOR_REQUIRED`, `ORGANIZATION_NOT_FOUND`,
+`SLUG_IN_USE`, `ALREADY_MEMBER`, `LAST_OWNER`, `INVITATION_NOT_FOUND`, `ORGANIZATION_LIMIT`,
 `INVALID_IMAGE` (`details.reason`: `format`, `size`, `missing`, `expired`, `invalid`),
 `STORAGE_ERROR`.
 
@@ -428,11 +570,15 @@ createAuth({
   secret,                      // string | string[]
   database,                    // postgresAdapter(pool) or your own DatabaseAdapter
   email: { adapter, appName, templates?, notices? },
-  password: { hasher?, policy?: { minLength: 12, maxLength: 128, validate? }, legacyVerify? },
+  password: {
+    hasher?, legacyVerify?,
+    // minLength 8 or more; require any of letter, lowercase, uppercase, number, symbol
+    policy?: { minLength: 12, maxLength: 128, require?: { letter: true, number: true, symbol: true }, validate? },
+  },
   session: { expiresIn: 864000, updateAge: 86400 },       // seconds
   verification: { codeLength: 6, expiresIn: 600, maxAttempts: 5, resendCooldown: 60 },
   rateLimit: { signInPerEmail: { max: 10, windowSeconds: 900 }, ... },
-  signUp: { autoSignInAfterVerification: true, unverifiedUserTtlMinutes: 60 },
+  signUp: { enabled: true, autoSignInAfterVerification: true, unverifiedUserTtlMinutes: 60 },
   account: {
     changeEmail: { confirmWith: ["password", "email-code"], notifyOldEmail: true, revokeOtherSessions: true },
     deleteAccount: { confirmWith: ["password", "email-code"] },

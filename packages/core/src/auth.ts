@@ -1,4 +1,5 @@
-import { createKeyRing, randomId, randomToken, seal, unseal } from "./crypto.ts";
+import { createKeyRing, hmac, randomId, randomToken, safeEqualHex, seal, unseal } from "./crypto.ts";
+import { newBackupCodes, newTotpSecret, normalizeBackupCode, otpauthUrl, verifyTotp } from "./totp.ts";
 import {
   defaultCodeTemplate,
   defaultNoticeTemplate,
@@ -7,6 +8,7 @@ import {
   type NoticeKind,
 } from "./email/index.ts";
 import { createOAuthEngine, type OAuthConfig, type OAuthProfile } from "./oauth.ts";
+import { createOrganizations, type OrganizationsConfig } from "./organizations.ts";
 import { fail, ok, RusAuthConfigError, type Result } from "./errors.ts";
 import {
   argon2idHasher,
@@ -37,6 +39,7 @@ import {
   type UploadTicket,
   type RequestContext,
   type Session,
+  type SessionRecord,
   type User,
   type UserRecord,
   type VerificationPurpose,
@@ -60,11 +63,45 @@ import {
 /* Configuration                                                       */
 /* ------------------------------------------------------------------ */
 
+/** How a session was started. */
+export type SignInMethod = "password" | "google" | "email-code" | "server";
+
+type HookResult = void | Promise<void>;
+
+/**
+ * Your code, run at moments in an account's life: create a profile row,
+ * send a welcome email, write an audit log... "after" hooks run once the
+ * change is saved; if one throws, the error is logged and the user's action
+ * still succeeds. beforeSignUp can refuse a sign-up.
+ */
+export interface AuthHooks {
+  /**
+   * Before a new account is made by sign-up, Google or email-code sign-in
+   * (not by auth.admin.createUser). Return false, or a message, to refuse
+   * (SIGN_UP_REJECTED), e.g. to allow only your company's email domain.
+   */
+  beforeSignUp?: (input: { email: string; name: string | null; method: SignInMethod }) =>
+    | boolean
+    | string
+    | void
+    | Promise<boolean | string | void>;
+  /** A new, verified account exists (after the email code, Google, email-code sign-in or admin.createUser). */
+  onUserCreated?: (user: User, info: { method: SignInMethod | "admin" }) => HookResult;
+  onSignIn?: (user: User, info: { method: SignInMethod; session: Session }) => HookResult;
+  onSignOut?: (info: { userId: string; sessionId: string }) => HookResult;
+  onPasswordChange?: (user: User, info: { reason: "change" | "reset" | "add" }) => HookResult;
+  onEmailChange?: (user: User, info: { oldEmail: string }) => HookResult;
+  onTwoFactorChange?: (user: User, info: { enabled: boolean }) => HookResult;
+  onUserBanned?: (user: User, info: { reason: string | null; until: Date | null; by: string | null }) => HookResult;
+  onUserUnbanned?: (user: User, info: { by: string | null }) => HookResult;
+  onUserDeleted?: (info: { id: string; email: string; by: string | null }) => HookResult;
+}
+
 /** How a signed-in user proves it is really them before a sensitive action. */
 export type ConfirmMethod = "password" | "email-code";
 
 /** Actions that can require confirmation. */
-export type SensitiveAction = "change-email" | "delete-account";
+export type SensitiveAction = "change-email" | "delete-account" | "two-factor";
 
 /**
  * What the user gives to confirm: their password, or a code from
@@ -86,6 +123,10 @@ export interface AccountConfig {
     revokeOtherSessions?: boolean;
   };
   deleteAccount?: {
+    confirmWith?: ConfirmMethod[] | "none";
+  };
+  /** Setting up two-factor sign-in. */
+  twoFactor?: {
     confirmWith?: ConfirmMethod[] | "none";
   };
   /**
@@ -150,7 +191,10 @@ const CONFIRM_METHODS: readonly ConfirmMethod[] = ["password", "email-code"];
 const CONFIRM_PURPOSE: Record<SensitiveAction, VerificationPurpose> = {
   "change-email": "confirm-change-email",
   "delete-account": "confirm-delete-account",
+  "two-factor": "confirm-two-factor",
 };
+
+const TWO_FACTOR_TICKET_SECONDS = 5 * 60;
 
 function readConfirmWith(value: unknown, path: string): ConfirmMethod[] | "none" {
   if (value === undefined) return [...CONFIRM_METHODS];
@@ -204,6 +248,21 @@ export interface RusAuthConfig {
   account?: AccountConfig;
   /** Profile images (upload straight from the browser to your storage). */
   image?: ImageConfig;
+  /** Your code at moments in an account's life. */
+  hooks?: AuthHooks;
+  /** Shops, teams or companies with their own members and roles. Off unless set. */
+  organizations?: OrganizationsConfig;
+  /**
+   * Sign in with a code emailed to the user, instead of a password. Off by
+   * default. With allowSignUp, an unknown email gets a new account (if
+   * sign-up is open). `link` puts a one-click link in the email, e.g.
+   * ({ verificationId, code }) => `https://myapp.com/sign-in/code?v=${verificationId}&c=${code}`.
+   */
+  emailCodeSignIn?: {
+    enabled?: boolean;
+    allowSignUp?: boolean;
+    link?: (challenge: { verificationId: string; code: string }) => string;
+  };
   /**
    * Role name → permissions. Default `{ user: [], admin: ["*"] }`.
    * Give your admin role "*" or the built-in "users:read" and "roles:assign".
@@ -218,6 +277,12 @@ export interface RusAuthConfig {
   /** Override limits, or `false` to disable (tests only). */
   rateLimit?: Partial<RateLimitRules> | false;
   signUp?: {
+    /**
+     * false closes public sign-up: signUp() returns SIGN_UP_DISABLED and Google
+     * sign-in only works for existing accounts. Accounts are then created with
+     * auth.admin.createUser. Default true.
+     */
+    enabled?: boolean;
     /** Sign the user in right after the email code is verified. Default true. */
     autoSignInAfterVerification?: boolean;
     /** Minutes before an unverified sign-up may be deleted by cleanup. Default 60. */
@@ -295,6 +360,12 @@ export function createAuth(config: RusAuthConfig) {
   const logError = (message: string, error: unknown) => logger.error(message, error);
 
   const policy: PasswordPolicy = { ...DEFAULT_PASSWORD_POLICY, ...config.password?.policy };
+  if (!Number.isInteger(policy.minLength) || policy.minLength < 8) {
+    throw new RusAuthConfigError("password.policy.minLength must be at least 8 (NIST SP 800-63B).");
+  }
+  if (!Number.isInteger(policy.maxLength) || policy.maxLength < policy.minLength || policy.maxLength > 1024) {
+    throw new RusAuthConfigError("password.policy.maxLength must be between minLength and 1024.");
+  }
   const hasher = config.password?.hasher ?? argon2idHasher();
   const passwords = createPasswordService(hasher, config.password?.legacyVerify);
 
@@ -322,11 +393,236 @@ export function createAuth(config: RusAuthConfig) {
   const roleModel = createRoleModel(config.roles, config.defaultRole);
 
   /** The application-facing user: no password hash, live roles and permissions. */
-  function toUser(record: UserRecord): User {
-    const { passwordHash, imageKey: _imageKey, roles: stored, ...user } = record;
-    const roles = roleModel.activeRoles(stored);
-    return { ...user, roles, hasPassword: passwordHash !== null, permissions: roleModel.permissionsOf(roles) };
+  function isBanned(record: UserRecord): boolean {
+    return record.bannedAt !== null && (record.bannedUntil === null || record.bannedUntil > now());
   }
+
+  function toUser(record: UserRecord): User {
+    const {
+      passwordHash,
+      imageKey: _imageKey,
+      twoFactorSecret: _secret,
+      twoFactorLastStep: _step,
+      twoFactorEnabledAt,
+      roles: stored,
+      ...user
+    } = record;
+    const roles = roleModel.activeRoles(stored);
+    const banned = isBanned(record);
+    return {
+      ...user,
+      // A suspension that has run out is shown as lifted.
+      bannedAt: banned ? record.bannedAt : null,
+      banReason: banned ? record.banReason : null,
+      bannedUntil: banned ? record.bannedUntil : null,
+      roles,
+      hasPassword: passwordHash !== null,
+      permissions: roleModel.permissionsOf(roles),
+      banned,
+      twoFactorEnabled: twoFactorEnabledAt !== null,
+    };
+  }
+
+  const hooks = config.hooks ?? {};
+
+  /** Runs an "after" hook; its errors are logged, never returned. */
+  async function runHook<K extends Exclude<keyof AuthHooks, "beforeSignUp">>(
+    name: K,
+    ...args: Parameters<NonNullable<AuthHooks[K]>>
+  ): Promise<void> {
+    const hook = hooks[name] as ((...a: unknown[]) => unknown) | undefined;
+    if (!hook) return;
+    try {
+      await hook(...args);
+    } catch (error) {
+      logError(`The ${name} hook failed`, error);
+    }
+  }
+
+  /** Lets beforeSignUp refuse a new account. */
+  async function signUpRefused(input: { email: string; name: string | null; method: SignInMethod }) {
+    if (!hooks.beforeSignUp) return null;
+    let answer: boolean | string | void;
+    try {
+      answer = await hooks.beforeSignUp(input);
+    } catch (error) {
+      logError("The beforeSignUp hook failed; the sign-up was refused", error);
+      return fail<never>("SIGN_UP_REJECTED");
+    }
+    if (answer === false) return fail<never>("SIGN_UP_REJECTED");
+    if (typeof answer === "string") return fail<never>("SIGN_UP_REJECTED", { message: answer });
+    return null;
+  }
+
+  function suspended(record: UserRecord) {
+    return fail<never>("ACCOUNT_SUSPENDED", {
+      details: { until: record.bannedUntil?.toISOString() ?? null, reason: record.banReason },
+    });
+  }
+
+  /**
+   * Every sign-in ends here: refuses suspended accounts, asks for the second
+   * factor when two-factor sign-in is on, then starts the session.
+   */
+  async function beginSession(
+    user: UserRecord,
+    context: RequestContext,
+    method: SignInMethod,
+    options: { twoFactorDone?: boolean } = {},
+  ): Promise<Result<SignedIn>> {
+    if (isBanned(user)) return suspended(user);
+
+    if (user.twoFactorEnabledAt && !options.twoFactorDone) {
+      const expiresAt = new Date(now().getTime() + TWO_FACTOR_TICKET_SECONDS * 1000);
+      const ticket = seal(
+        keys.current("two-factor"),
+        JSON.stringify({ u: user.id, m: method, e: expiresAt.getTime() }),
+      );
+      return fail("TWO_FACTOR_REQUIRED", { details: { ticket, expiresAt: expiresAt.toISOString(), method } });
+    }
+
+    const session = await sessions.create(db, user.id, context);
+    const result = toUser(user);
+    await runHook("onSignIn", result, { method, session: session.session });
+    return ok({ user: result, session });
+  }
+
+  function backupCodeHash(key: Buffer, userId: string, code: string) {
+    return hmac(key, `backup|${userId}|${code}`);
+  }
+
+  /**
+   * Checks a second factor: a code from the authenticator app (each code
+   * works once) or a backup code (removed when used).
+   */
+  async function checkSecondFactor(
+    user: UserRecord,
+    input: { code?: unknown; backupCode?: unknown },
+  ): Promise<Result<"totp" | "backup">> {
+    if (!user.twoFactorSecret) return fail("INVALID_CODE");
+
+    const blocked = await limited([["passwordCheckPerUser", user.id]]);
+    if (blocked) return blocked;
+
+    if (input.backupCode !== undefined && input.backupCode !== null && input.backupCode !== "") {
+      const code = normalizeBackupCode(input.backupCode);
+      if (!code) return fail("INVALID_CODE");
+      for (const key of keys.all("two-factor")) {
+        if (await db.consumeBackupCode(user.id, backupCodeHash(key, user.id, code))) return ok("backup");
+      }
+      return fail("INVALID_CODE");
+    }
+
+    const secret = unseal(keys.all("two-factor"), user.twoFactorSecret);
+    if (!secret) return fail("INVALID_CODE");
+
+    const step = verifyTotp(secret, input.code, now());
+    // A code that was already used (even a correct one) is refused: replay.
+    if (step === null || !(await db.advanceTwoFactorStep(user.id, step))) return fail("INVALID_CODE");
+    return ok("totp");
+  }
+
+  async function storeBackupCodes(userId: string): Promise<string[]> {
+    const codes = newBackupCodes();
+    const key = keys.current("two-factor");
+    await db.replaceBackupCodes(userId, codes.map((code) => backupCodeHash(key, userId, code)));
+    return codes;
+  }
+
+  /**
+   * Rules for acting on another user (delete, suspend, end sessions): not
+   * yourself, only users whose permissions you have, and users who manage
+   * roles only by a full admin.
+   */
+  function canActOn(actor: User, target: UserRecord): Result<never> | null {
+    if (target.id === actor.id) return fail("INVALID_INPUT", { message: "You cannot do this to your own account." });
+    const targetUser = toUser(target);
+    const managesRoles = targetUser.roles.some((role) => roleModel.protectedRoles.has(role));
+    if ((managesRoles && !actor.permissions.includes("*")) || !canManageRole(actor.permissions, targetUser.permissions)) {
+      return fail("PERMISSION_DENIED", { message: "You can only act on users whose permissions you have yourself." });
+    }
+    return null;
+  }
+
+  async function banRecord(
+    target: UserRecord,
+    input: { reason?: unknown; until?: unknown },
+    by: string | null,
+  ): Promise<Result<{ user: User }>> {
+    const reason = input.reason === undefined || input.reason === null || input.reason === "" ? null : input.reason;
+    if (reason !== null && (typeof reason !== "string" || reason.length > 500)) {
+      return fail("INVALID_INPUT", { details: { field: "reason" } });
+    }
+
+    let until: Date | null = null;
+    if (input.until !== undefined && input.until !== null && input.until !== "") {
+      until = input.until instanceof Date ? input.until : new Date(String(input.until));
+      if (Number.isNaN(until.getTime()) || until <= now()) return fail("INVALID_INPUT", { details: { field: "until" } });
+    }
+
+    // Never suspend the last active holder of a role that manages roles.
+    for (const role of roleModel.activeRoles(target.roles).filter((r) => roleModel.protectedRoles.has(r))) {
+      const holders = await db.listUsers({ role, includeUnverified: true, limit: 100 });
+      if (!holders.some((h) => h.id !== target.id && !isBanned(h))) return fail("LAST_ADMIN");
+    }
+
+    const updated = await db.transaction(async (tx) => {
+      const saved = await tx.updateUser(target.id, { bannedAt: now(), banReason: reason as string | null, bannedUntil: until });
+      await tx.deleteUserSessions(target.id);
+      return saved;
+    });
+    if (!updated) return fail("USER_NOT_FOUND");
+
+    const user = toUser(updated);
+    await runHook("onUserBanned", user, { reason: reason as string | null, until, by });
+    return ok({ user });
+  }
+
+  async function unbanRecord(target: UserRecord, by: string | null): Promise<Result<{ user: User }>> {
+    const updated = await db.updateUser(target.id, { bannedAt: null, banReason: null, bannedUntil: null });
+    if (!updated) return fail("USER_NOT_FOUND");
+    const user = toUser(updated);
+    await runHook("onUserUnbanned", user, { by });
+    return ok({ user });
+  }
+
+  const orgs = createOrganizations({
+    config: config.organizations,
+    db,
+    now,
+    toUser,
+    signedIn: async (token) => {
+      const resolved = await requireSession(token);
+      return resolved ? ok({ user: toUser(resolved.user), session: toSession(resolved.record) }) : fail("UNAUTHORIZED");
+    },
+    limited: (hits) => limited(hits),
+    sendInvite: async (input) => {
+      const template = noticeTemplates["organization-invite"] ?? defaultNoticeTemplate;
+      const content = template({
+        appName: config.email.appName,
+        kind: "organization-invite",
+        to: input.to,
+        newEmailMasked: "",
+        organizationName: input.organizationName,
+        inviterName: input.inviterName,
+        role: input.role,
+        ...(input.link ? { link: input.link } : {}),
+      });
+      const sending = config.email.adapter.send({ to: input.to, ...content }).catch((error: unknown) => {
+        logError("Sending an invitation email failed", error);
+      });
+      if (config.backgroundTask) config.backgroundTask(sending);
+      else await sending;
+    },
+  });
+
+  const sessionList = (records: SessionRecord[], currentId: string | null) => {
+    const current = now();
+    return records
+      .filter((record) => record.expiresAt > current)
+      .sort((a, b) => b.lastActiveAt.getTime() - a.lastActiveAt.getTime())
+      .map((record) => ({ ...toSession(record), current: record.id === currentId }));
+  };
 
   const oauth = createOAuthEngine({ config: config.oauth, keys, now, logError });
   const linkByEmail = config.oauth?.linkByEmail ?? true;
@@ -334,6 +630,7 @@ export function createAuth(config: RusAuthConfig) {
   const confirmWith: Record<SensitiveAction, ConfirmMethod[] | "none"> = {
     "change-email": readConfirmWith(config.account?.changeEmail?.confirmWith, "account.changeEmail.confirmWith"),
     "delete-account": readConfirmWith(config.account?.deleteAccount?.confirmWith, "account.deleteAccount.confirmWith"),
+    "two-factor": readConfirmWith(config.account?.twoFactor?.confirmWith, "account.twoFactor.confirmWith"),
   };
   const notifyOldEmail = config.account?.changeEmail?.notifyOldEmail ?? true;
   const revokeOnEmailChange = config.account?.changeEmail?.revokeOtherSessions ?? true;
@@ -341,6 +638,8 @@ export function createAuth(config: RusAuthConfig) {
   const images = readImageConfig(config.image);
 
   const autoSignIn = config.signUp?.autoSignInAfterVerification ?? true;
+  const signUpEnabled = config.signUp?.enabled ?? true;
+  const codeSignIn = config.emailCodeSignIn ?? {};
   const unverifiedTtlMinutes = config.signUp?.unverifiedUserTtlMinutes ?? 60;
 
   async function limited(
@@ -357,7 +656,14 @@ export function createAuth(config: RusAuthConfig) {
 
   async function requireSession(token: unknown) {
     const resolved = await sessions.validate(db, token);
-    return resolved ?? null;
+    if (!resolved) return null;
+
+    // A suspended account's sessions stop working at once.
+    if (isBanned(resolved.user)) {
+      await db.deleteSession(resolved.record.id);
+      return null;
+    }
+    return resolved;
   }
 
   /** Session + access rule check shared by authorize() and the admin API. */
@@ -535,11 +841,15 @@ export function createAuth(config: RusAuthConfig) {
    */
   async function deleteUserRecord(
     record: UserRecord,
-    options: { keepLastAdmin: boolean },
+    options: { keepLastAdmin: boolean; by?: string | null },
   ): Promise<Result<{ deleted: true }>> {
     const guarded = options.keepLastAdmin
       ? roleModel.activeRoles(record.roles).filter((role) => roleModel.protectedRoles.has(role))
       : [];
+
+    // Organizations: never leave one without an owner.
+    const orgCheck = await orgs.beforeUserDelete(record.id);
+    if (!orgCheck.ok) return orgCheck;
 
     // Cheap check first, so beforeDelete does not run for a deletion that
     // is going to be refused. The locked check below is the real guard.
@@ -581,6 +891,10 @@ export function createAuth(config: RusAuthConfig) {
       throw error;
     }
 
+    // Organizations where they were the only member go with them.
+    for (const organizationId of orgCheck.data.organizationsToDelete) await db.deleteOrganization(organizationId);
+
+    await runHook("onUserDeleted", { id: record.id, email: record.email, by: options.by ?? null });
     return ok({ deleted: true });
   }
 
@@ -618,6 +932,9 @@ export function createAuth(config: RusAuthConfig) {
           await link(existing.id);
           return ok({ user: existing, isNewUser: false });
         }
+
+        // With sign-up closed, Google can sign in existing accounts only.
+        if (!signUpEnabled) return fail("SIGN_UP_DISABLED");
 
         // An unverified sign-up with this email was never proven; the
         // provider just proved the inbox. Replace it so whoever chose that
@@ -668,6 +985,8 @@ export function createAuth(config: RusAuthConfig) {
       input: { email: unknown; password: unknown; name?: unknown },
       context: RequestContext = {},
     ): Promise<Result<PendingVerification>> {
+      if (!signUpEnabled) return fail("SIGN_UP_DISABLED");
+
       const email = normalizeEmail(input.email);
       if (!isValidEmail(email)) return fail("INVALID_EMAIL");
 
@@ -682,6 +1001,9 @@ export function createAuth(config: RusAuthConfig) {
         ["sendCodePerEmail", email],
       ]);
       if (blocked) return blocked;
+
+      const refused = await signUpRefused({ email, name, method: "password" });
+      if (refused) return refused;
 
       const passwordHash = await passwords.hash(input.password as string);
       const id = randomId();
@@ -744,7 +1066,7 @@ export function createAuth(config: RusAuthConfig) {
 
       const record = checked.data;
 
-      return db.transaction(async (tx) => {
+      const outcome = await db.transaction(async (tx): Promise<Result<{ user: UserRecord; created: boolean }>> => {
         const user = await tx.findUserById(record.userId);
 
         // The account was replaced or its email changed since the code was sent.
@@ -755,11 +1077,19 @@ export function createAuth(config: RusAuthConfig) {
           : ((await tx.updateUser(user.id, { emailVerified: true })) ?? user);
 
         await tx.deleteUserVerifications(user.id, "email-verification");
-
-        const session = autoSignIn ? await sessions.create(tx, user.id, context) : null;
-
-        return ok({ user: toUser(verified), session });
+        return ok({ user: verified, created: !user.emailVerified });
       });
+      if (!outcome.ok) return outcome;
+
+      const { user, created } = outcome.data;
+      if (created) await runHook("onUserCreated", toUser(user), { method: "password" });
+
+      if (!autoSignIn || isBanned(user)) return ok({ user: toUser(user), session: null });
+
+      const started = await beginSession(user, context, "password");
+      // Two-factor sign-in cannot be on for a brand-new account; if it is,
+      // the email is verified and the user signs in normally.
+      return started.ok ? started : ok({ user: toUser(user), session: null });
     },
 
     /**
@@ -845,9 +1175,7 @@ export function createAuth(config: RusAuthConfig) {
         });
       }
 
-      const session = await sessions.create(db, user.id, context);
-
-      return ok({ user: toUser(user), session });
+      return beginSession(user, context, "password");
     },
 
     /* --------------------------- Sessions ---------------------------- */
@@ -872,13 +1200,17 @@ export function createAuth(config: RusAuthConfig) {
       const user = await db.findUserById(userId);
       if (!user) return fail("UNAUTHORIZED");
 
-      return ok({ user: toUser(user), session: await sessions.create(db, user.id, context) });
+      // Your code authenticated the user; suspension still applies.
+      return beginSession(user, context, "server", { twoFactorDone: true });
     },
 
     /** Ends the session. Always succeeds, so it is safe to call twice. */
     async signOut(token: unknown): Promise<Result<{ signedOut: true }>> {
       const resolved = await requireSession(token);
-      if (resolved) await db.deleteSession(resolved.record.id);
+      if (resolved) {
+        await db.deleteSession(resolved.record.id);
+        await runHook("onSignOut", { userId: resolved.user.id, sessionId: resolved.record.id });
+      }
 
       return ok({ signedOut: true });
     },
@@ -1011,7 +1343,7 @@ export function createAuth(config: RusAuthConfig) {
       const record = checked.data;
       const passwordHash = await passwords.hash(input.newPassword as string);
 
-      return db.transaction(async (tx) => {
+      const outcome = await db.transaction(async (tx): Promise<Result<{ user: UserRecord; created: boolean }>> => {
         const user = await tx.findUserById(record.userId);
         if (!user || user.email !== record.email) return fail("INVALID_CODE");
 
@@ -1020,8 +1352,14 @@ export function createAuth(config: RusAuthConfig) {
         await tx.deleteUserSessions(user.id);
         await tx.deleteUserVerifications(user.id, "password-reset");
 
-        return ok({ user: toUser(updated ?? user) });
+        return ok({ user: updated ?? user, created: !user.emailVerified });
       });
+      if (!outcome.ok) return outcome;
+
+      const user = toUser(outcome.data.user);
+      if (outcome.data.created) await runHook("onUserCreated", user, { method: "password" });
+      await runHook("onPasswordChange", user, { reason: "reset" });
+      return ok({ user });
     },
 
     /* ---------------------- Change / add password -------------------- */
@@ -1049,7 +1387,7 @@ export function createAuth(config: RusAuthConfig) {
 
       const passwordHash = await passwords.hash(input.newPassword as string);
 
-      return db.transaction(async (tx) => {
+      const outcome = await db.transaction(async (tx) => {
         await tx.updateUser(user.id, { passwordHash });
 
         const revokedSessions =
@@ -1059,6 +1397,8 @@ export function createAuth(config: RusAuthConfig) {
 
         return ok({ revokedSessions });
       });
+      await runHook("onPasswordChange", toUser(user), { reason: "change" });
+      return outcome;
     },
 
     /** Step 1 of adding a password to an account that has none: emails a code. */
@@ -1125,6 +1465,9 @@ export function createAuth(config: RusAuthConfig) {
         const revokedSessions = await tx.deleteUserSessions(user.id, resolved.record.id);
 
         return ok({ revokedSessions });
+      }).then(async (outcome) => {
+        if (outcome.ok) await runHook("onPasswordChange", toUser({ ...user, passwordHash }), { reason: "add" });
+        return outcome;
       });
     },
 
@@ -1284,6 +1627,7 @@ export function createAuth(config: RusAuthConfig) {
       if (outcome.ok && notifyOldEmail && oldEmail !== newEmail) {
         await sendNotice("email-changed", oldEmail, newEmail);
       }
+      if (outcome.ok) await runHook("onEmailChange", outcome.data.user, { oldEmail });
 
       return outcome;
     },
@@ -1332,7 +1676,13 @@ export function createAuth(config: RusAuthConfig) {
 
       let upload: UploadTicket;
       try {
-        upload = await images.storage.createUpload({ key, formats: images.formats, now: current, expiresAt });
+        upload = await images.storage.createUpload({
+          key,
+          formats: images.formats,
+          maxBytes: images.maxBytes,
+          now: current,
+          expiresAt,
+        });
       } catch (error) {
         logError("Creating an image upload failed", error);
         return fail("STORAGE_ERROR");
@@ -1445,17 +1795,302 @@ export function createAuth(config: RusAuthConfig) {
       const finished = await oauth.finish(input);
       if (!finished.ok) return finished;
 
-      const resolved = await resolveOAuthUser(finished.data.profile);
+      const profile = finished.data.profile;
+
+      // Would this make a new account? Then beforeSignUp may refuse it.
+      const linked = await db.findOAuthAccount(profile.provider, profile.providerAccountId);
+      const existing = linked ? null : await db.findUserByEmail(profile.email);
+      if (!linked && !existing?.emailVerified && signUpEnabled && profile.emailVerified) {
+        const refused = await signUpRefused({ email: profile.email, name: profile.name, method: "google" });
+        if (refused) return refused;
+      }
+
+      const resolved = await resolveOAuthUser(profile);
       if (!resolved.ok) return resolved;
 
-      const session = await sessions.create(db, resolved.data.user.id, context);
+      if (resolved.data.isNewUser) await runHook("onUserCreated", toUser(resolved.data.user), { method: "google" });
 
-      return ok({
-        user: toUser(resolved.data.user),
-        session,
-        redirectTo: finished.data.redirectTo,
-        isNewUser: resolved.data.isNewUser,
+      const started = await beginSession(resolved.data.user, context, "google");
+      if (!started.ok) {
+        // Keep where to go after the second factor.
+        if (started.error.code === "TWO_FACTOR_REQUIRED") {
+          started.error.details = { ...started.error.details, redirectTo: finished.data.redirectTo };
+        }
+        return started;
+      }
+
+      return ok({ ...started.data, redirectTo: finished.data.redirectTo, isNewUser: resolved.data.isNewUser });
+    },
+
+    /* -------------------------- Organizations ------------------------ */
+
+    ...orgs.api,
+
+    /* ------------------------ Email-code sign-in --------------------- */
+
+    /**
+     * Emails a sign-in code (and link, if configured). The answer is the same
+     * whether or not the account exists. Needs emailCodeSignIn.enabled.
+     */
+    async requestSignInCode(
+      input: { email: unknown; name?: unknown },
+      context: RequestContext = {},
+    ): Promise<Result<{ verification: CodeChallenge }>> {
+      if (!codeSignIn.enabled) return fail("NOT_FOUND", { message: "Email-code sign-in is not enabled." });
+
+      const email = normalizeEmail(input.email);
+      if (!isValidEmail(email)) return fail("INVALID_EMAIL");
+
+      const blocked = await limited([
+        ["sendCodePerEmail", email],
+        ["sendCodePerIp", context.ipAddress],
+      ]);
+      if (blocked) return blocked;
+
+      const delivery = {
+        ...(config.backgroundTask ? { background: config.backgroundTask } : {}),
+        ...(codeSignIn.link ? { link: codeSignIn.link } : {}),
+      };
+
+      let user = await db.findUserByEmail(email);
+
+      // An unverified sign-up may carry a password someone else chose:
+      // never sign it in. It is replaced only if new accounts are allowed.
+      if (!user?.emailVerified) {
+        const canCreate = codeSignIn.allowSignUp === true && signUpEnabled;
+        if (!canCreate) {
+          await db.findLatestVerification(randomId(), "sign-in"); // similar timing
+          return ok({ verification: codes.decoy() });
+        }
+
+        const name = normalizeName(input.name) ?? null;
+        const refused = await signUpRefused({ email, name, method: "email-code" });
+        if (refused) return ok({ verification: codes.decoy() });
+
+        try {
+          user = await db.transaction(async (tx) => {
+            const existing = await tx.findUserByEmail(email);
+            if (existing?.emailVerified) return existing;
+            if (existing) await tx.deleteUser(existing.id);
+            const created = await tx.createUser({ id: randomId(), email, emailVerified: false, name, passwordHash: null });
+            for (const role of roleModel.defaultRoles) await tx.addUserRole(created.id, role, null);
+            return { ...created, roles: [...roleModel.defaultRoles] };
+          });
+        } catch (error) {
+          if (!(error instanceof UniqueViolationError)) throw error;
+          user = await db.findUserByEmail(email);
+          if (!user) return ok({ verification: codes.decoy() });
+        }
+      }
+
+      const issued = await codes.issue(db, { userId: user.id, email: user.email, purpose: "sign-in" }, delivery);
+      return ok({ verification: issued.challenge });
+    },
+
+    /** Signs in with the emailed code. Two-factor sign-in still applies. */
+    async signInWithCode(
+      input: { verificationId: unknown; code: unknown },
+      context: RequestContext = {},
+    ): Promise<Result<SignedIn & { isNewUser: boolean }>> {
+      if (!codeSignIn.enabled) return fail("NOT_FOUND", { message: "Email-code sign-in is not enabled." });
+
+      const blocked = await limited([["verifyCodePerIp", context.ipAddress]]);
+      if (blocked) return blocked;
+
+      const checked = await codes.check(db, {
+        verificationId: input.verificationId,
+        code: input.code,
+        purpose: "sign-in",
+        consume: true,
       });
+      if (!checked.ok) return checked;
+
+      let user = await db.findUserById(checked.data.userId);
+      if (!user || user.email !== checked.data.email) return fail("INVALID_CODE");
+
+      const isNewUser = !user.emailVerified;
+      if (isNewUser) {
+        user = (await db.updateUser(user.id, { emailVerified: true })) ?? user;
+        await runHook("onUserCreated", toUser(user), { method: "email-code" });
+      }
+
+      const started = await beginSession(user, context, "email-code");
+      return started.ok ? ok({ ...started.data, isNewUser }) : started;
+    },
+
+    /* ----------------------- Two-factor sign-in ---------------------- */
+
+    /**
+     * Step 2 of signing in when two-factor sign-in is on. Sign-in returned
+     * TWO_FACTOR_REQUIRED with `details.ticket` (valid 5 minutes); send it
+     * back with a code from the authenticator app, or a backup code.
+     */
+    async verifyTwoFactor(
+      input: { ticket: unknown; code?: unknown; backupCode?: unknown },
+      context: RequestContext = {},
+    ): Promise<Result<SignedIn & { usedBackupCode: boolean }>> {
+      const raw = typeof input.ticket === "string" ? unseal(keys.all("two-factor"), input.ticket) : null;
+      type Ticket = { u?: unknown; m?: unknown; e?: unknown };
+      let ticket: Ticket | null = null;
+      try {
+        ticket = raw ? (JSON.parse(raw) as Ticket) : null;
+      } catch {
+        ticket = null;
+      }
+
+      if (!ticket || typeof ticket.u !== "string" || typeof ticket.e !== "number" || ticket.e <= now().getTime()) {
+        return fail("UNAUTHORIZED", { message: "Please sign in again." });
+      }
+
+      const user = await db.findUserById(ticket.u);
+      if (!user || !user.twoFactorEnabledAt) return fail("UNAUTHORIZED", { message: "Please sign in again." });
+
+      const checked = await checkSecondFactor(user, input);
+      if (!checked.ok) return checked;
+
+      const method = (["password", "google", "email-code"] as const).find((m) => m === ticket!.m) ?? "password";
+      const started = await beginSession(user, context, method, { twoFactorDone: true });
+      return started.ok ? ok({ ...started.data, usedBackupCode: checked.data === "backup" }) : started;
+    },
+
+    /** Whether two-factor sign-in is on, and how many backup codes are left. */
+    async twoFactorStatus(token: unknown): Promise<Result<{ enabled: boolean; backupCodesRemaining: number }>> {
+      const resolved = await requireSession(token);
+      if (!resolved) return fail("UNAUTHORIZED");
+      const enabled = resolved.user.twoFactorEnabledAt !== null;
+      return ok({ enabled, backupCodesRemaining: enabled ? await db.countBackupCodes(resolved.user.id) : 0 });
+    },
+
+    /**
+     * Step 1 of turning two-factor sign-in on: confirms it's the user (as
+     * account.twoFactor.confirmWith says) and returns a new secret. Show
+     * `otpauthUrl` as a QR code (or `secret` to type in).
+     */
+    async startTwoFactorSetup(
+      token: unknown,
+      input: { confirm?: unknown } = {},
+      context: RequestContext = {},
+    ): Promise<Result<{ secret: string; otpauthUrl: string }>> {
+      const resolved = await requireSession(token);
+      if (!resolved) return fail("UNAUTHORIZED");
+      const user = resolved.user;
+
+      if (user.twoFactorEnabledAt) return fail("INVALID_INPUT", { message: "Two-factor sign-in is already on." });
+
+      const denied = await confirmIdentity(user, "two-factor", input.confirm, context);
+      if (denied) return denied;
+
+      const secret = newTotpSecret();
+      await db.updateUser(user.id, {
+        twoFactorSecret: seal(keys.current("two-factor"), secret),
+        twoFactorLastStep: null,
+      });
+
+      return ok({ secret, otpauthUrl: otpauthUrl({ secret, issuer: config.email.appName, account: user.email }) });
+    },
+
+    /**
+     * Step 2: the first code from the app turns it on. Returns ten backup
+     * codes, shown once. Other devices are signed out.
+     */
+    async enableTwoFactor(token: unknown, input: { code: unknown }): Promise<Result<{ backupCodes: string[]; revokedSessions: number }>> {
+      const resolved = await requireSession(token);
+      if (!resolved) return fail("UNAUTHORIZED");
+      const user = resolved.user;
+
+      if (user.twoFactorEnabledAt) return fail("INVALID_INPUT", { message: "Two-factor sign-in is already on." });
+      if (!user.twoFactorSecret) return fail("INVALID_INPUT", { message: "Start the setup first." });
+
+      const checked = await checkSecondFactor(user, { code: input.code });
+      if (!checked.ok) return checked;
+
+      const updated = await db.updateUser(user.id, { twoFactorEnabledAt: now() });
+      const backupCodes = await storeBackupCodes(user.id);
+      const revokedSessions = await db.deleteUserSessions(user.id, resolved.record.id);
+
+      if (updated) await runHook("onTwoFactorChange", toUser(updated), { enabled: true });
+      return ok({ backupCodes, revokedSessions });
+    },
+
+    /** Turns two-factor sign-in off; needs a current code or a backup code. */
+    async disableTwoFactor(token: unknown, input: { code?: unknown; backupCode?: unknown }): Promise<Result<{ user: User }>> {
+      const resolved = await requireSession(token);
+      if (!resolved) return fail("UNAUTHORIZED");
+      const user = resolved.user;
+
+      if (!user.twoFactorEnabledAt) return fail("INVALID_INPUT", { message: "Two-factor sign-in is not on." });
+
+      const checked = await checkSecondFactor(user, input);
+      if (!checked.ok) return checked;
+
+      const updated = await db.updateUser(user.id, { twoFactorSecret: null, twoFactorEnabledAt: null, twoFactorLastStep: null });
+      await db.replaceBackupCodes(user.id, []);
+      if (!updated) return fail("UNAUTHORIZED");
+
+      const result = toUser(updated);
+      await runHook("onTwoFactorChange", result, { enabled: false });
+      return ok({ user: result });
+    },
+
+    /** New backup codes (the old ones stop working); needs a current code. */
+    async regenerateBackupCodes(token: unknown, input: { code: unknown }): Promise<Result<{ backupCodes: string[] }>> {
+      const resolved = await requireSession(token);
+      if (!resolved) return fail("UNAUTHORIZED");
+      if (!resolved.user.twoFactorEnabledAt) return fail("INVALID_INPUT", { message: "Two-factor sign-in is not on." });
+
+      const checked = await checkSecondFactor(resolved.user, { code: input.code });
+      if (!checked.ok) return checked;
+
+      return ok({ backupCodes: await storeBackupCodes(resolved.user.id) });
+    },
+
+    /* -------------------- Managing other users ---------------------- */
+
+    /**
+     * Suspends a user: they cannot sign in and their sessions end at once.
+     * `until` (a date) makes it temporary. Needs "users:ban"; same rules as
+     * deleting (only users whose permissions you have). The last active
+     * admin cannot be suspended.
+     */
+    async banUser(token: unknown, input: { userId: unknown; reason?: unknown; until?: unknown }): Promise<Result<{ user: User }>> {
+      const access = await authorizeToken(token, { permission: BUILT_IN_PERMISSIONS.usersBan });
+      if (!access.ok) return access;
+      const target = typeof input.userId === "string" && input.userId.length <= 64 ? await db.findUserById(input.userId) : null;
+      if (!target) return fail("USER_NOT_FOUND");
+      const denied = canActOn(access.data.user, target);
+      if (denied) return denied;
+      return banRecord(target, input, access.data.user.id);
+    },
+
+    /** Lifts a suspension. Needs "users:ban". */
+    async unbanUser(token: unknown, input: { userId: unknown }): Promise<Result<{ user: User }>> {
+      const access = await authorizeToken(token, { permission: BUILT_IN_PERMISSIONS.usersBan });
+      if (!access.ok) return access;
+      const target = typeof input.userId === "string" && input.userId.length <= 64 ? await db.findUserById(input.userId) : null;
+      if (!target) return fail("USER_NOT_FOUND");
+      const denied = canActOn(access.data.user, target);
+      if (denied) return denied;
+      return unbanRecord(target, access.data.user.id);
+    },
+
+    /** Another user's signed-in devices. Needs "users:read". */
+    async listUserSessions(token: unknown, input: { userId: unknown }): Promise<Result<{ sessions: SessionWithFlag[] }>> {
+      const access = await authorizeToken(token, { permission: BUILT_IN_PERMISSIONS.usersRead });
+      if (!access.ok) return access;
+      const target = typeof input.userId === "string" && input.userId.length <= 64 ? await db.findUserById(input.userId) : null;
+      if (!target) return fail("USER_NOT_FOUND");
+      return ok({ sessions: sessionList(await db.listUserSessions(target.id), access.data.session.id) });
+    },
+
+    /** Signs another user out everywhere (e.g. a hacked account). Needs "sessions:revoke". */
+    async revokeUserSessions(token: unknown, input: { userId: unknown }): Promise<Result<{ revoked: number }>> {
+      const access = await authorizeToken(token, { permission: BUILT_IN_PERMISSIONS.sessionsRevoke });
+      if (!access.ok) return access;
+      const target = typeof input.userId === "string" && input.userId.length <= 64 ? await db.findUserById(input.userId) : null;
+      if (!target) return fail("USER_NOT_FOUND");
+      const denied = canActOn(access.data.user, target);
+      if (denied) return denied;
+      return ok({ revoked: await db.deleteUserSessions(target.id) });
     },
 
     /* ---------------------- Roles and permissions -------------------- */
@@ -1529,14 +2164,10 @@ export function createAuth(config: RusAuthConfig) {
         return fail("INVALID_INPUT", { message: "Use deleteAccount to delete your own account." });
       }
 
-      const targetUser = toUser(target);
-      const managesRoles = targetUser.roles.some((role) => roleModel.protectedRoles.has(role));
+      const denied = canActOn(actor, target);
+      if (denied) return denied;
 
-      if ((managesRoles && !actor.permissions.includes("*")) || !canManageRole(actor.permissions, targetUser.permissions)) {
-        return fail("PERMISSION_DENIED", { message: "You can only delete users whose permissions you have yourself." });
-      }
-
-      return deleteUserRecord(target, { keepLastAdmin: true });
+      return deleteUserRecord(target, { keepLastAdmin: true, by: actor.id });
     },
 
     /* --------------------------- Maintenance ------------------------- */
@@ -1574,6 +2205,86 @@ export function createAuth(config: RusAuthConfig) {
       const user = await db.findUserByEmail(normalizeEmail(email));
       return user ? ok({ user: toUser(user) }) : fail("USER_NOT_FOUND");
     },
+    /**
+     * Creates an account directly, already verified, with no email sent:
+     * the first admin at deploy time, staff accounts when sign-up is closed,
+     * or an import. Without a password the person sets one with "Forgot
+     * password" (or signs in with Google). `roles` default to defaultRole.
+     */
+    async createUser(input: {
+      email: string;
+      password?: string;
+      name?: string | null;
+      roles?: string[];
+    }): Promise<Result<{ user: User }>> {
+      const email = normalizeEmail(input.email);
+      if (!isValidEmail(email)) return fail("INVALID_EMAIL");
+
+      const name = normalizeName(input.name);
+      if (name === undefined) return fail("INVALID_INPUT", { details: { field: "name" } });
+
+      const roles = input.roles ?? roleModel.defaultRoles;
+      const unknown = roles.filter((role) => !roleModel.isRole(role));
+      if (unknown.length > 0) return fail("INVALID_ROLE", { details: { roles: unknown } });
+
+      if (input.password !== undefined) {
+        const weak = await weakPassword(input.password, email);
+        if (weak) return weak;
+      }
+
+      const passwordHash = input.password !== undefined ? await passwords.hash(input.password) : null;
+
+      try {
+        const outcome = await db.transaction(async (tx): Promise<Result<UserRecord>> => {
+          const existing = await tx.findUserByEmail(email);
+          if (existing?.emailVerified) return fail("EMAIL_IN_USE");
+
+          // An unverified sign-up was never proven: the new account replaces it.
+          if (existing) await tx.deleteUser(existing.id);
+
+          const user = await tx.createUser({ id: randomId(), email, emailVerified: true, name, passwordHash });
+          for (const role of new Set(roles)) await tx.addUserRole(user.id, role, null);
+
+          return ok({ ...user, roles: [...new Set(roles)] });
+        });
+
+        if (!outcome.ok) return outcome;
+        const user = toUser(outcome.data);
+        await runHook("onUserCreated", user, { method: "admin" });
+        return ok({ user });
+      } catch (error) {
+        if (error instanceof UniqueViolationError) return fail("EMAIL_IN_USE");
+        throw error;
+      }
+    },
+    /** Organizations without permission checks: seed data, imports, support tools. */
+    organizations: orgs.admin,
+    /** Suspends a user (trusted: no permission checks; the last active admin is still kept). */
+    async banUser(userId: string, options: { reason?: string; until?: Date } = {}): Promise<Result<{ user: User }>> {
+      const target = await db.findUserById(userId);
+      return target ? banRecord(target, options, null) : fail("USER_NOT_FOUND");
+    },
+    async unbanUser(userId: string): Promise<Result<{ user: User }>> {
+      const target = await db.findUserById(userId);
+      return target ? unbanRecord(target, null) : fail("USER_NOT_FOUND");
+    },
+    /** Signs a user out on every device. */
+    async revokeUserSessions(userId: string): Promise<Result<{ revoked: number }>> {
+      const target = await db.findUserById(userId);
+      return target ? ok({ revoked: await db.deleteUserSessions(target.id) }) : fail("USER_NOT_FOUND");
+    },
+    /**
+     * Turns two-factor sign-in off for a user who lost their phone and
+     * backup codes. Check who they are yourself first.
+     */
+    async disableTwoFactor(userId: string): Promise<Result<{ user: User }>> {
+      const updated = await db.updateUser(userId, { twoFactorSecret: null, twoFactorEnabledAt: null, twoFactorLastStep: null });
+      if (!updated) return fail("USER_NOT_FOUND");
+      await db.replaceBackupCodes(userId, []);
+      const user = toUser(updated);
+      await runHook("onTwoFactorChange", user, { enabled: false });
+      return ok({ user });
+    },
     /** Deletes any user. Runs beforeDelete; refuses the last admin unless allowed. */
     async deleteUser(userId: string, options: { allowDeletingLastAdmin?: boolean } = {}): Promise<Result<{ deleted: true }>> {
       const user = await db.findUserById(userId);
@@ -1599,6 +2310,7 @@ export function createAuth(config: RusAuthConfig) {
   return {
     api,
     admin,
+    organizations: orgs.roles,
     roles: {
       names: [...roleModel.roles.keys()],
       permissionsOf: (role: string) => [...(roleModel.roles.get(role) ?? [])],
@@ -1606,10 +2318,12 @@ export function createAuth(config: RusAuthConfig) {
     options: {
       oauthProviders: [...oauth.providers],
       oauthStateMaxAge: oauth.maxAge,
+      signUpEnabled,
       images: images ? { formats: [...images.formats], maxBytes: images.maxBytes } : null,
+      emailCodeSignIn: codeSignIn.enabled === true,
       session: sessionOptions,
       verification: verificationOptions,
-      passwordPolicy: { minLength: policy.minLength, maxLength: policy.maxLength },
+      passwordPolicy: { minLength: policy.minLength, maxLength: policy.maxLength, require: { ...policy.require } },
     },
   };
 }

@@ -10,6 +10,8 @@ export interface CodeEmailContext {
   purpose: VerificationPurpose;
   expiresInMinutes: number;
   to: string;
+  /** A sign-in link, when the app gives one (email-code sign-in). */
+  link?: string;
 }
 
 export type CodeEmailTemplate = (
@@ -46,6 +48,14 @@ const COPY: Record<VerificationPurpose, { subject: string; intro: string }> = {
     subject: "Confirm it's you",
     intro: "Use this code to confirm changing your account's email address.",
   },
+  "confirm-two-factor": {
+    subject: "Confirm it's you",
+    intro: "Use this code to confirm turning on two-factor sign-in.",
+  },
+  "sign-in": {
+    subject: "Your sign-in code",
+    intro: "Use this code to sign in.",
+  },
   "confirm-delete-account": {
     subject: "Confirm deleting your account",
     intro: "Use this code to confirm permanently deleting your account. This cannot be undone.",
@@ -63,32 +73,60 @@ export const defaultCodeTemplate: CodeEmailTemplate = (context) => {
     subject: `${copy.subject} - ${context.appName}`,
     text:
       `${copy.intro}\n\n${context.code}\n\n` +
+      (context.link ? `Or open this link: ${context.link}\n\n` : "") +
       `This code expires in ${minutes} minutes. If you did not request it, you can ignore this email.`,
     html:
       `<div style="font-family:Arial,Helvetica,sans-serif;max-width:480px;margin:0 auto;padding:24px;color:#111">` +
       `<h1 style="font-size:20px;margin:0 0 16px">${app}</h1>` +
       `<p style="margin:0 0 16px">${escapeHtml(copy.intro)}</p>` +
       `<p style="font-size:28px;letter-spacing:6px;font-weight:bold;margin:0 0 16px">${code}</p>` +
+      (context.link
+        ? `<p style="margin:0 0 16px"><a href="${escapeHtml(context.link)}" style="color:#111">Sign in with one click</a></p>`
+        : "") +
       `<p style="margin:0;color:#555;font-size:13px">This code expires in ${minutes} minutes. ` +
       `If you did not request it, you can ignore this email.</p></div>`,
   };
 };
 
 /** Security notices: emails that tell the user something changed. */
-export type NoticeKind = "email-changed";
+export type NoticeKind = "email-changed" | "organization-invite";
 
 export interface NoticeEmailContext {
   appName: string;
   kind: NoticeKind;
   to: string;
-  /** The new address, masked (for example "ru•••••@example.com"). */
+  /** email-changed: the new address, masked (for example "ru•••••@example.com"). */
   newEmailMasked: string;
+  /** organization-invite */
+  organizationName?: string;
+  inviterName?: string;
+  role?: string;
+  link?: string;
 }
 
 export type NoticeEmailTemplate = (context: NoticeEmailContext) => Omit<EmailMessage, "to">;
 
 /** Sent to the old address after an email change. */
 export const defaultNoticeTemplate: NoticeEmailTemplate = (context) => {
+  if (context.kind === "organization-invite") {
+    const org = context.organizationName ?? "an organization";
+    const line = `${context.inviterName ?? "Someone"} invited you to join ${org} on ${context.appName} as ${context.role ?? "a member"}.`;
+    const how = context.link
+      ? "Open the link below while signed in with this email address."
+      : `Sign in to ${context.appName} with this email address to accept.`;
+    return {
+      subject: `You are invited to ${org} - ${context.appName}`,
+      text: `${line}\n\n${how}${context.link ? `\n\n${context.link}` : ""}\n\nIf you did not expect this, ignore this email.`,
+      html:
+        `<div style="font-family:Arial,Helvetica,sans-serif;max-width:480px;margin:0 auto;padding:24px;color:#111">` +
+        `<h1 style="font-size:20px;margin:0 0 16px">${escapeHtml(context.appName)}</h1>` +
+        `<p style="margin:0 0 16px">${escapeHtml(line)}</p>` +
+        `<p style="margin:0 0 16px">${escapeHtml(how)}</p>` +
+        (context.link ? `<p style="margin:0 0 16px"><a href="${escapeHtml(context.link)}" style="color:#111">Accept the invitation</a></p>` : "") +
+        `<p style="margin:0;color:#555;font-size:13px">If you did not expect this, ignore this email.</p></div>`,
+    };
+  }
+
   const app = escapeHtml(context.appName);
   const masked = escapeHtml(context.newEmailMasked);
   const line = `The email address for your ${context.appName} account was changed to ${context.newEmailMasked}.`;

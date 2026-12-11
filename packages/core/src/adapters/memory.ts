@@ -1,7 +1,10 @@
 import {
   UniqueViolationError,
   type DatabaseAdapter,
+  type InvitationRecord,
+  type MemberRecord,
   type OAuthAccountRecord,
+  type OrganizationRecord,
   type SessionRecord,
   type UserRecord,
   type VerificationRecord,
@@ -26,6 +29,11 @@ export function memoryAdapter(options: { now?: () => Date } = {}): DatabaseAdapt
   const windows = new Map<string, { count: number; resetAt: Date }>();
   const roles = new Map<string, Set<string>>();
   const accounts = new Map<string, OAuthAccountRecord>();
+  const backupCodes = new Map<string, Set<string>>();
+  const organizations = new Map<string, OrganizationRecord>();
+  const members = new Map<string, MemberRecord>(); // `${orgId}\u0000${userId}`
+  const invitations = new Map<string, InvitationRecord>();
+  const memberKey = (orgId: string, userId: string) => `${orgId}\u0000${userId}`;
   const accountKey = (provider: string, id: string) => `${provider}\u0000${id}`;
 
   const copy = <T extends object>(value: T | undefined | null): T | null =>
@@ -41,6 +49,8 @@ export function memoryAdapter(options: { now?: () => Date } = {}): DatabaseAdapt
 
   function removeUserData(userId: string) {
     roles.delete(userId);
+    backupCodes.delete(userId);
+    for (const [key, m] of members) if (m.userId === userId) members.delete(key);
     for (const [key, a] of accounts) if (a.userId === userId) accounts.delete(key);
     for (const [id, s] of sessions) if (s.userId === userId) sessions.delete(id);
     for (const [id, v] of verifications) if (v.userId === userId) verifications.delete(id);
@@ -66,7 +76,20 @@ export function memoryAdapter(options: { now?: () => Date } = {}): DatabaseAdapt
       }
 
       const time = now();
-      const record: UserRecord = { ...input, image: null, imageKey: null, roles: [], createdAt: time, updatedAt: time };
+      const record: UserRecord = {
+        ...input,
+        image: null,
+        imageKey: null,
+        roles: [],
+        bannedAt: null,
+        banReason: null,
+        bannedUntil: null,
+        twoFactorSecret: null,
+        twoFactorEnabledAt: null,
+        twoFactorLastStep: null,
+        createdAt: time,
+        updatedAt: time,
+      };
       users.set(record.id, record);
 
       return withRoles(record)!;
@@ -211,6 +234,99 @@ export function memoryAdapter(options: { now?: () => Date } = {}): DatabaseAdapt
         .map((u) => withRoles(u)!);
     },
 
+    async advanceTwoFactorStep(userId, step) {
+      const user = users.get(userId);
+      if (!user || (user.twoFactorLastStep !== null && user.twoFactorLastStep >= step)) return false;
+      user.twoFactorLastStep = step;
+      return true;
+    },
+
+    async replaceBackupCodes(userId, codeHashes) {
+      if (codeHashes.length === 0) backupCodes.delete(userId);
+      else backupCodes.set(userId, new Set(codeHashes));
+    },
+
+    async consumeBackupCode(userId, codeHash) {
+      return backupCodes.get(userId)?.delete(codeHash) ?? false;
+    },
+
+    async countBackupCodes(userId) {
+      return backupCodes.get(userId)?.size ?? 0;
+    },
+
+    async createOrganization(org) {
+      for (const o of organizations.values()) if (o.slug === org.slug) throw new UniqueViolationError("slug");
+      organizations.set(org.id, structuredClone(org));
+    },
+    async findOrganization(id) {
+      return copy(organizations.get(id));
+    },
+    async findOrganizationBySlug(slug) {
+      for (const o of organizations.values()) if (o.slug === slug) return copy(o);
+      return null;
+    },
+    async updateOrganization(id, patch) {
+      const org = organizations.get(id);
+      if (!org) return null;
+      if (patch.slug && patch.slug !== org.slug) {
+        for (const o of organizations.values()) if (o.slug === patch.slug) throw new UniqueViolationError("slug");
+      }
+      Object.assign(org, Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined)), { updatedAt: now() });
+      return copy(org);
+    },
+    async deleteOrganization(id) {
+      for (const [key, m] of members) if (m.organizationId === id) members.delete(key);
+      for (const [key, i] of invitations) if (i.organizationId === id) invitations.delete(key);
+      return organizations.delete(id);
+    },
+    async addMember(member) {
+      const key = memberKey(member.organizationId, member.userId);
+      if (members.has(key) || !organizations.has(member.organizationId) || !users.has(member.userId)) return false;
+      members.set(key, structuredClone(member));
+      return true;
+    },
+    async findMember(orgId, userId) {
+      return copy(members.get(memberKey(orgId, userId)));
+    },
+    async listMembers(orgId) {
+      return [...members.values()].filter((m) => m.organizationId === orgId).map((m) => copy(m)!);
+    },
+    async listUserMemberships(userId) {
+      return [...members.values()]
+        .filter((m) => m.userId === userId && organizations.has(m.organizationId))
+        .map((m) => ({ member: copy(m)!, organization: copy(organizations.get(m.organizationId))! }));
+    },
+    async setMemberRole(orgId, userId, role, { protectedRoles }) {
+      const member = members.get(memberKey(orgId, userId));
+      if (!member) return "not-found";
+      const isProtected = (r: string | null) => r !== null && protectedRoles.includes(r);
+      if (isProtected(member.role) && !isProtected(role)) {
+        const others = [...members.values()].filter((m) => m.organizationId === orgId && m.userId !== userId && isProtected(m.role));
+        if (others.length === 0) return "last-owner";
+      }
+      if (role === null) members.delete(memberKey(orgId, userId));
+      else member.role = role;
+      return "done";
+    },
+    async createInvitation(invitation) {
+      for (const [key, i] of invitations) {
+        if (i.organizationId === invitation.organizationId && i.email === invitation.email) invitations.delete(key);
+      }
+      invitations.set(invitation.id, structuredClone(invitation));
+    },
+    async findInvitation(id) {
+      return copy(invitations.get(id));
+    },
+    async listInvitations(orgId) {
+      return [...invitations.values()].filter((i) => i.organizationId === orgId).map((i) => copy(i)!);
+    },
+    async listInvitationsByEmail(email) {
+      return [...invitations.values()].filter((i) => i.email === email).map((i) => copy(i)!);
+    },
+    async deleteInvitation(id) {
+      return invitations.delete(id);
+    },
+
     async findOAuthAccount(provider, providerAccountId) {
       return copy(accounts.get(accountKey(provider, providerAccountId)));
     },
@@ -259,6 +375,7 @@ export function memoryAdapter(options: { now?: () => Date } = {}): DatabaseAdapt
       }
 
       for (const [key, w] of windows) if (w.resetAt <= time) windows.delete(key);
+      for (const [key, i] of invitations) if (i.expiresAt <= time) invitations.delete(key);
 
       for (const [id, u] of users) {
         if (!u.emailVerified && u.createdAt < unverifiedUsersCreatedBefore) {

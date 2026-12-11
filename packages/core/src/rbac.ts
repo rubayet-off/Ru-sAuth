@@ -10,6 +10,10 @@ export const BUILT_IN_PERMISSIONS = {
   usersRead: "users:read",
   rolesAssign: "roles:assign",
   usersDelete: "users:delete",
+  usersBan: "users:ban",
+  sessionsRevoke: "sessions:revoke",
+  /** Act as an owner in every organization (marketplace staff). */
+  organizationsManage: "organizations:manage",
 } as const;
 
 /** role name → permissions. "*" means everything; "product:*" means every product permission. */
@@ -78,6 +82,17 @@ export function createRoleModel(config: RolesConfig | undefined, defaultRole: st
   const protectedRoles = new Set(
     [...roles].filter(([, perms]) => perms.includes("*") || perms.includes(BUILT_IN_PERMISSIONS.rolesAssign)).map(([name]) => name),
   );
+
+  // Every new sign-up gets the default roles. A role that can manage roles
+  // ("*" or roles:assign) there would make everyone who signs up an admin.
+  for (const role of defaults) {
+    if (protectedRoles.has(role)) {
+      throw new RusAuthConfigError(
+        `defaultRole "${role}" can manage roles ("*" or roles:assign), so everyone who signs up would become an admin. ` +
+          "Use a normal role as the default and give admin roles with auth.admin.assignRole or auth.admin.createUser.",
+      );
+    }
+  }
 
   return {
     roles,

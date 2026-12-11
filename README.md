@@ -11,7 +11,8 @@ Your database, your email provider, your UI. RusAuth does the security.
 | [`@rusauth/next`](packages/next) | Next.js App Router: route exports and `getServerSession` | 0.1 |
 | [`@rusauth/express`](packages/express) | Express and plain Node.js | 0.1 |
 | [`@rusauth/client`](packages/client) | Any frontend (React, Vue, plain JS) or mobile app | 0.1 |
-| `apps/web` | rusauth.vercel.app: homepage, docs and live demo | planned |
+| [`@rusauth/react`](packages/react) | React hooks: `useSession`, `useUser`, `usePermission` | 0.1 |
+| [`apps/web`](apps/web) | rusauth.vercel.app: homepage, docs and live demo | 0.1 |
 
 ## How the pieces fit
 
@@ -28,15 +29,19 @@ Button in any UI ──> @rusauth/client ──HTTP──> @rusauth/next or /exp
    - 3a ✅ Roles and permissions (RBAC): customer / seller / admin or any roles you define
    - 3b ✅ Google sign-in, name and email changes, account deletion (your app picks the confirmation)
    - 3c ✅ Profile photo (Cloudinary or your own storage)
-4. **Website:** homepage, documentation and demo built on the published packages
-5. **1.0:** migration CLI, independent security review, MFA (TOTP), then passkeys
+4. **Website** ✅ homepage, documentation and live demo in [`apps/web`](apps/web) (rusauth.vercel.app)
+5. **Complete feature set** ✅ suspend/ban users, hooks, two-factor sign-in (TOTP), email-code
+   sign-in, organizations with per-organization roles, React hooks, S3/R2 storage, MySQL and SQLite
+6. **1.0:** publish to npm, independent security review, then passkeys and more sign-in providers
 
 ## Develop
 
 ```bash
 npm install
-npm test                      # memory adapter
+npm test                      # memory and SQLite
 RUSAUTH_TEST_PG=127.0.0.1:5432:postgres:postgres npm test   # also against a real Postgres
+RUSAUTH_TEST_MYSQL=mysql://root:pass@127.0.0.1:3306/rusauth_test npm test  # and MySQL (npm i -D mysql2 -w @rusauth/core)
+npm run dev                   # the website on http://localhost:3000 (see apps/web/README.md)
 ```
 
 The packages run on Node.js 20.19 or newer. Running the tests needs Node.js 22.18 or newer

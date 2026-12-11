@@ -204,4 +204,42 @@ export const requireRole = (handler: RusAuthHandler, role: string | string[]) =>
 export const requirePermission = (handler: RusAuthHandler, permission: string | string[]) =>
   requireSession(handler, { permission });
 
+/**
+ * Middleware: signed in, a member of the organization the request names, and
+ * allowed to do `permission`. The membership is in `res.locals.auth.membership`.
+ *
+ * ```ts
+ * app.post("/api/shops/:shopId/products",
+ *   requireOrganization(handler, { organizationId: (req) => req.params.shopId, permission: "product:create" }),
+ *   createProduct);
+ * ```
+ */
+export function requireOrganization<R extends IncomingMessage>(
+  handler: RusAuthHandler,
+  rule: { organizationId: (req: R) => string | undefined; permission?: string | string[]; role?: string | string[] },
+) {
+  return async (req: R, res: ServerResponse & { locals?: Record<string, unknown> }, next: Next): Promise<void> => {
+    try {
+      const result = await handler.authorizeOrganization(toHeaders(req), {
+        organizationId: rule.organizationId(req),
+        ...(rule.permission !== undefined ? { permission: rule.permission } : {}),
+        ...(rule.role !== undefined ? { role: rule.role } : {}),
+      });
+
+      if (!result.ok) {
+        res.statusCode = result.error.status;
+        res.setHeader("Content-Type", "application/json; charset=utf-8");
+        res.setHeader("Cache-Control", "no-store");
+        res.end(JSON.stringify({ error: { code: result.error.code, message: result.error.message } }));
+        return;
+      }
+
+      res.locals = { ...res.locals, auth: { user: result.data.user, session: result.data.session, membership: result.data.membership } };
+      next();
+    } catch (error) {
+      next(error);
+    }
+  };
+}
+
 export { hasPermission, hasRole } from "@rusauth/core";

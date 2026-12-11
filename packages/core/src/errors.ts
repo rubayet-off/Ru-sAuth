@@ -21,6 +21,24 @@ export const ERROR_STATUS = {
   USER_NOT_FOUND: 404,
   INVALID_ROLE: 400,
   LAST_ADMIN: 409,
+  /** Public sign-up is turned off (signUp.enabled: false). */
+  SIGN_UP_DISABLED: 403,
+  /** beforeSignUp refused this sign-up. */
+  SIGN_UP_REJECTED: 403,
+  /** The account is suspended (details.until, details.reason). */
+  ACCOUNT_SUSPENDED: 403,
+  /** The password (or Google) was right; now a code from the authenticator app is needed (details.ticket). */
+  TWO_FACTOR_REQUIRED: 403,
+  /** No such organization, or you are not a member of it. */
+  ORGANIZATION_NOT_FOUND: 404,
+  SLUG_IN_USE: 409,
+  ALREADY_MEMBER: 409,
+  /** An organization must keep at least one owner. */
+  LAST_OWNER: 409,
+  /** No such invitation for you (or it expired). */
+  INVITATION_NOT_FOUND: 404,
+  /** The user owns as many organizations as allowed. */
+  ORGANIZATION_LIMIT: 409,
   /** A sensitive action needs a password or an email code (see details.methods). */
   CONFIRMATION_REQUIRED: 403,
   /** The OAuth provider sign-in failed or its state did not match. */
@@ -63,6 +81,16 @@ const DEFAULT_MESSAGES: Record<AuthErrorCode, string> = {
   USER_NOT_FOUND: "That user does not exist.",
   INVALID_ROLE: "That role does not exist.",
   LAST_ADMIN: "This is the last user with this role; give it to someone else first.",
+  SIGN_UP_DISABLED: "New accounts can only be created by an administrator.",
+  SIGN_UP_REJECTED: "This account cannot be created.",
+  ACCOUNT_SUSPENDED: "This account is suspended.",
+  TWO_FACTOR_REQUIRED: "Enter the code from your authenticator app.",
+  ORGANIZATION_NOT_FOUND: "That organization does not exist, or you are not a member.",
+  SLUG_IN_USE: "That address is already taken. Choose another.",
+  ALREADY_MEMBER: "This person is already a member.",
+  LAST_OWNER: "An organization needs at least one owner. Make someone else owner first.",
+  INVITATION_NOT_FOUND: "This invitation does not exist or has expired.",
+  ORGANIZATION_LIMIT: "You cannot create more organizations.",
   CONFIRMATION_REQUIRED: "Please confirm it's you to continue.",
   OAUTH_FAILED: "Signing in with the provider failed. Please try again.",
   OAUTH_CANCELLED: "Sign-in was cancelled.",

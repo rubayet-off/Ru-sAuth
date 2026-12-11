@@ -220,6 +220,7 @@ describe("cloudinary storage", () => {
     const ticket = await storage.createUpload({
       key: "rusauth/avatars/u1/abc",
       formats: ["png", "jpg"],
+      maxBytes: 1_000_000,
       now: new Date("2026-01-01T00:00:00Z"),
       expiresAt: new Date("2026-01-01T00:15:00Z"),
     });

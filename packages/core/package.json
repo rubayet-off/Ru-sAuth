@@ -21,6 +21,16 @@
       "types": "./dist/adapters/postgres.d.ts",
       "default": "./dist/adapters/postgres.js"
     },
+    "./sqlite": {
+      "rusauth-source": "./src/adapters/sqlite.ts",
+      "types": "./dist/adapters/sqlite.d.ts",
+      "default": "./dist/adapters/sqlite.js"
+    },
+    "./mysql": {
+      "rusauth-source": "./src/adapters/mysql.ts",
+      "types": "./dist/adapters/mysql.d.ts",
+      "default": "./dist/adapters/mysql.js"
+    },
     "./memory": {
       "rusauth-source": "./src/adapters/memory.ts",
       "types": "./dist/adapters/memory.d.ts",

@@ -55,6 +55,11 @@ if (result.ok) {
 | `uploadImage(file)` | Profile photo in one call; checks type and size first, then the server checks with storage |
 | `createImageUpload()`, `setImage({ uploadId })`, `removeImage()` | The same steps one by one |
 | `oauthUrl("google", { redirectTo? })`, `signInWithOAuth("google", { redirectTo? })` | Google sign-in link / redirect |
+| `requestSignInCode({ email })`, `signInWithCode({ verificationId, code })` | Sign in with an emailed code |
+| `verifyTwoFactor({ ticket, code })` | Second step when sign-in answers `TWO_FACTOR_REQUIRED` |
+| `twoFactor.status/startSetup/enable/disable/regenerateBackupCodes` | Two-factor settings |
+| `organizations.create/list/get/update/delete/members/invite/accept/changeRole/removeMember/leave/transferOwnership` | Shops and teams |
+| `admin.banUser/unbanUser/listUserSessions/revokeUserSessions` | Need `users:ban`, `users:read`, `sessions:revoke` |
 | `subscribe(listener)` | Called when the session changes in this or another tab |
 | `admin.listUsers({ role?, search?, limit?, cursor? })` | Needs `users:read` on the server |
 | `admin.getUser({ userId })`, `admin.assignRole({ userId, role })`, `admin.removeRole(...)` | Needs `users:read` / `roles:assign` |
